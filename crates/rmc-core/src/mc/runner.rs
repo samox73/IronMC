@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use crate::random::{ChainId, DefaultRng, SeedSource};
 use crate::{Merge, Result, RmcError};
 
-use super::run::{NoopCallbacks, NullMeasurement, SimulationParams, SimulationStats, run_chain};
+use super::run::{NoopCallbacks, SimulationParams, SimulationStats, run_chain};
 use super::traits::{Kernel, Measurement, RunCallbacks};
 
 /// Everything a finished run produces. Ignore the fields you don't need.
@@ -19,6 +19,19 @@ pub struct RunReport<State, K, O> {
 }
 
 type NoCallbacks = fn(ChainId) -> NoopCallbacks;
+
+/// Routes the warmup's per-cycle `measure` to the chain measurement's `measure_warmup`.
+struct WarmupView<'a, M>(&'a mut M);
+
+impl<State, M: Measurement<State>> Measurement<State> for WarmupView<'_, M> {
+    type Output = ();
+
+    fn measure(&mut self, state: &State) {
+        self.0.measure_warmup(state);
+    }
+
+    fn finish(self) {}
+}
 
 /// Builder for orchestrated Monte Carlo runs.
 pub struct Runner<'p, B, CB = NoCallbacks, WCB = NoCallbacks> {
@@ -161,7 +174,7 @@ impl<'p, B, CB, WCB> Runner<'p, B, CB, WCB> {
         let run_one = |chain_id: ChainId,
                        resume_state: Option<(State, DefaultRng)>|
          -> Result<(SimulationStats, M::Output, K, State, DefaultRng)> {
-            let (built_state, mut kernel, measurement) = (self.build)(chain_id);
+            let (built_state, mut kernel, mut measurement) = (self.build)(chain_id);
             let (mut state, mut rng, do_warmup) = match resume_state {
                 Some((state, rng)) => (state, rng, false),
                 None => (built_state, self.seed.rng_for(chain_id), true),
@@ -175,7 +188,7 @@ impl<'p, B, CB, WCB> Runner<'p, B, CB, WCB> {
                     state,
                     &mut rng,
                     &mut kernel,
-                    NullMeasurement,
+                    WarmupView(&mut measurement),
                     warmup,
                     callbacks,
                 )?;

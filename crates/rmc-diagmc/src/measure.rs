@@ -1,7 +1,7 @@
 use num_complex::Complex64;
 use rmc_core::mc::Measurement;
 use rmc_core::{Merge, Result, RmcError};
-use rmc_stats::ScalarJackknife;
+use rmc_stats::{Blocking, LogTrace, ScalarJackknife};
 use serde::{Deserialize, Serialize};
 
 use crate::diagram::Diagram;
@@ -52,8 +52,10 @@ pub struct Batch {
     pub count: u64,
 }
 
-/// Batches are chain-major with exactly n_batches per chain
 impl MeasurementData {
+    /// Raw batches, chain-major: `finish` keeps exactly `n_batches` entries per
+    /// chain (a folded tail leaves an empty batch behind), and `merge` appends
+    /// chains in order, so batch `i` belongs to local chain `i / n_batches`.
     pub fn batches(&self) -> &[Batch] {
         &self.batches
     }
@@ -100,14 +102,90 @@ impl Batch {
     }
 }
 
+/// First τ-bin of the thermodynamic estimator's fit window: the number of bin
+/// centres `(b + ½)·max_tau/num_bins` below `tau_fit`. The one definition
+/// shared by `summarize` and the per-chain diagnostics, so both restrict to
+/// exactly the same samples.
+pub fn first_fit_bin(num_bins: usize, max_tau: f64, tau_fit: f64) -> usize {
+    let bin_width = max_tau / num_bins as f64;
+    (0..num_bins)
+        .take_while(|&bin| (bin as f64 + 0.5) * bin_width < tau_fit)
+        .count()
+}
+
+/// Trace fields of [`ChainDiagnostics::trace`], in storage order.
+pub const TRACE_FIELDS: [&str; 7] = ["count", "order", "re_phase", "im_phase", "tau", "a", "b"];
+/// Components of [`ChainDiagnostics::blocking`], in storage order.
+pub const BLOCKING_OBSERVABLES: [&str; 4] = ["order", "re_phase", "a", "b"];
+
+/// Per-chain record for offline warmup and error analysis. It only observes
+/// the chain: enabling it changes neither the trajectory nor any estimator.
+///
+/// Per cycle, with Θ = [τ-bin ≥ `first_fit_bin`]: `a = Re(phase)·E_loc·Θ` and
+/// `b = Re(phase)·Θ`, so `Σa / Σb` is the thermodynamic estimator and its
+/// delta-method linearization is a linear combination of the blocked
+/// components.
+#[derive(Clone, Debug)]
+pub struct ChainDiagnostics {
+    /// Global chain id.
+    pub chain: u64,
+    /// Warmup cycles seen (in this leg).
+    pub warmup_cycles: u64,
+    /// Measured cycles seen (in this leg).
+    pub measured_cycles: u64,
+    /// Block sums of [`TRACE_FIELDS`] over all cycles, warmup first.
+    pub trace: LogTrace,
+    /// Blocking moments of [`BLOCKING_OBSERVABLES`] over measured cycles.
+    pub blocking: Blocking,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeasurementData {
     batches: Vec<Batch>,
+    /// Not serialized: diagnostics are written to their own files, so the
+    /// serialized form of the batches is the same with and without them.
+    #[serde(skip)]
+    diagnostics: Vec<ChainDiagnostics>,
+}
+
+impl MeasurementData {
+    /// Records of the chains that ran with diagnostics, in merge order.
+    pub fn diagnostics(&self) -> &[ChainDiagnostics] {
+        &self.diagnostics
+    }
+}
+
+impl MeasurementData {
+    /// Add the next leg of the same chains, batch by batch. A chain's batches
+    /// in consecutive legs are correlated; summed, they stay one jackknife
+    /// replicate instead of counting as independent ones.
+    // ponytail: pairs batches by index, so a deadline-truncated leg weights the
+    // replicates unequally; one batch per chain is the fix if that ever matters.
+    pub fn add_leg(&mut self, later: Self) -> Result<()> {
+        if self.batches.len() != later.batches.len() {
+            return Err(RmcError::InvalidState(format!(
+                "legs hold different batch counts: {} vs {}",
+                self.batches.len(),
+                later.batches.len()
+            )));
+        }
+        for (batch, next) in self.batches.iter_mut().zip(later.batches) {
+            // An empty batch may have no histogram storage (folded tail).
+            if batch.count == 0 {
+                *batch = next;
+            } else if next.count > 0 {
+                batch.add_assign(&next);
+            }
+        }
+        self.diagnostics.extend(later.diagnostics);
+        Ok(())
+    }
 }
 
 impl Merge for MeasurementData {
     fn merge(mut self, other: Self) -> Self {
         self.batches.extend(other.batches);
+        self.diagnostics.extend(other.diagnostics);
         self
     }
 }
@@ -118,6 +196,8 @@ pub struct DiagMeasurement {
     batch_len: usize,
     next: usize,
     max_tau: f64,
+    first_fit_bin: usize,
+    diagnostics: Option<ChainDiagnostics>,
 }
 
 impl DiagMeasurement {
@@ -127,6 +207,7 @@ impl DiagMeasurement {
         n_batches: usize,
         expected_samples: usize,
         max_tau: f64,
+        tau_fit: f64,
     ) -> Self {
         Self {
             model,
@@ -134,6 +215,60 @@ impl DiagMeasurement {
             batch_len: expected_samples.max(1).div_ceil(n_batches).max(1),
             next: 0,
             max_tau,
+            first_fit_bin: first_fit_bin(num_bins, max_tau, tau_fit),
+            diagnostics: None,
+        }
+    }
+
+    /// Also record [`ChainDiagnostics`] for this chain (off by default).
+    pub fn with_diagnostics(mut self, chain: u64) -> Self {
+        self.diagnostics = Some(ChainDiagnostics {
+            chain,
+            warmup_cycles: 0,
+            measured_cycles: 0,
+            trace: LogTrace::new(TRACE_FIELDS.len()).expect("non-zero field count"),
+            blocking: Blocking::new(BLOCKING_OBSERVABLES.len()).expect("non-zero dimension"),
+        });
+        self
+    }
+
+    pub fn has_diagnostics(&self) -> bool {
+        self.diagnostics.is_some()
+    }
+
+    fn tau_bin(&self, tau: f64) -> usize {
+        let num_bins = self.batches[0].hist.len();
+        ((tau / self.max_tau * num_bins as f64) as usize).min(num_bins - 1)
+    }
+
+    /// Feed one cycle to the diagnostics; `measured` cycles also enter the
+    /// blocking accumulator, warmup cycles only the trace.
+    fn record_diagnostics(
+        &mut self,
+        measured: bool,
+        bin: usize,
+        tau: f64,
+        order: usize,
+        phase: Complex64,
+        local_energy: f64,
+    ) {
+        let in_window = bin >= self.first_fit_bin;
+        let Some(diagnostics) = &mut self.diagnostics else {
+            return;
+        };
+        // Branch instead of multiplying by Θ: E_loc need not be finite
+        // outside the window (τ → 0).
+        let (a, b) = if in_window { (phase.re * local_energy, phase.re) } else { (0.0, 0.0) };
+        let order = order as f64;
+        diagnostics.trace.add(
+            diagnostics.warmup_cycles + diagnostics.measured_cycles,
+            &[1.0, order, phase.re, phase.im, tau, a, b],
+        );
+        if measured {
+            diagnostics.blocking.push(&[order, phase.re, a, b]);
+            diagnostics.measured_cycles += 1;
+        } else {
+            diagnostics.warmup_cycles += 1;
         }
     }
 }
@@ -144,8 +279,8 @@ impl DiagMeasurement {
     /// sample log carries exactly these fields).
     pub fn measure_sample(&mut self, tau: f64, order: usize, phase: Complex64, local_energy: f64) {
         let batch = (self.next / self.batch_len).min(self.batches.len() - 1);
-        let bin = ((tau / self.max_tau * self.batches[batch].hist.len() as f64) as usize)
-            .min(self.batches[batch].hist.len() - 1);
+        let bin = self.tau_bin(tau);
+        self.record_diagnostics(true, bin, tau, order, phase, local_energy);
         let data = &mut self.batches[batch];
         data.hist[bin] += phase;
         data.eloc_hist[bin] += phase * local_energy;
@@ -154,6 +289,20 @@ impl DiagMeasurement {
         data.order_sum += order as f64;
         data.count += 1;
         self.next += 1;
+    }
+
+    /// Record one warmup cycle in the diagnostics trace; the estimators never
+    /// see it. A no-op without diagnostics — callers that must compute
+    /// `local_energy` just for this should check [`has_diagnostics`](Self::has_diagnostics).
+    pub fn measure_warmup_sample(
+        &mut self,
+        tau: f64,
+        order: usize,
+        phase: Complex64,
+        local_energy: f64,
+    ) {
+        let bin = self.tau_bin(tau);
+        self.record_diagnostics(false, bin, tau, order, phase, local_energy);
     }
 
     /// `finish` as a plain method (the trait consumes `self`; drivers that do
@@ -176,6 +325,19 @@ impl Measurement<Diagram> for DiagMeasurement {
         );
     }
 
+    fn measure_warmup(&mut self, diagram: &Diagram) {
+        // The local-energy walk is O(order): skip it unless it is recorded.
+        if self.has_diagnostics() {
+            let local_energy = local_energy(diagram, self.model.as_ref());
+            self.measure_warmup_sample(
+                diagram.tau(),
+                diagram.order,
+                diagram.cached_phase(),
+                local_energy,
+            );
+        }
+    }
+
     fn finish(mut self) -> Self::Output {
         // A deadline-truncated run leaves a partial trailing batch; below half
         // a batch its noisy mean would distort the equal-weight jackknives, so
@@ -191,6 +353,7 @@ impl Measurement<Diagram> for DiagMeasurement {
         }
         MeasurementData {
             batches: self.batches,
+            diagnostics: self.diagnostics.into_iter().collect(),
         }
     }
 }
@@ -262,7 +425,7 @@ pub fn summarize(
     };
 
     let green_energy = energy_curve(&total, &nonempty);
-    let first_fit_bin = tau.partition_point(|&t| t < tau_fit);
+    let first_fit_bin = first_fit_bin(num_bins, max_tau, tau_fit);
     let e0_thermo_mean = energy_ratio(&total, first_fit_bin);
     if !e0_thermo_mean.is_finite() {
         if fixed_tau {
@@ -501,7 +664,7 @@ mod tests {
         let mut diagram = Diagram::new(0.0, Vector3::zeros(), 4.0, 0, 4);
         diagram.set_vertex_tau(diagram.tail, 1.0);
         let counts = |samples: usize| {
-            let mut measurement = DiagMeasurement::new(model.clone(), 4, 10, 100, 4.0);
+            let mut measurement = DiagMeasurement::new(model.clone(), 4, 10, 100, 4.0, 2.0);
             for _ in 0..samples {
                 measurement.measure(&diagram);
             }
@@ -520,5 +683,67 @@ mod tests {
         assert_eq!(counts(35), vec![10, 10, 10, 5]);
         // Complete run: untouched.
         assert_eq!(counts(100), vec![10; 10]);
+    }
+
+    #[test]
+    fn add_leg_sums_batches_in_place() {
+        use crate::model::FrohlichModel;
+
+        let model = std::sync::Arc::new(FrohlichModel::new(1.0));
+        let mut diagram = Diagram::new(0.0, Vector3::zeros(), 4.0, 0, 4);
+        diagram.set_vertex_tau(diagram.tail, 1.0);
+        let leg = |samples: usize| {
+            let mut measurement = DiagMeasurement::new(model.clone(), 4, 10, 100, 4.0, 2.0);
+            for _ in 0..samples {
+                measurement.measure(&diagram);
+            }
+            measurement.finish()
+        };
+        // 32 samples leave an emptied (storage-less) batch behind the fold.
+        let mut data = leg(32);
+        data.add_leg(leg(100)).unwrap();
+        let counts: Vec<_> = data.batches.iter().map(|batch| batch.count).collect();
+        assert_eq!(counts, vec![20, 20, 22, 10, 10, 10, 10, 10, 10, 10]);
+        assert!(data.batches.iter().all(|batch| batch.hist.len() == 4));
+        assert!(data.add_leg(MeasurementData { batches: vec![], diagnostics: vec![] }).is_err());
+    }
+
+    /// Level-0 diagnostics sums reproduce the batch estimators exactly (same
+    /// per-sample terms, same fit window), and the trace counts every cycle.
+    #[test]
+    fn diagnostics_reproduce_thermo_estimator_and_sign() {
+        use crate::model::FrohlichModel;
+
+        let model = std::sync::Arc::new(FrohlichModel::new(1.0));
+        let (max_tau, tau_fit) = (4.0, 2.2);
+        let mut measurement =
+            DiagMeasurement::new(model, 8, 4, 300, max_tau, tau_fit).with_diagnostics(7);
+        for i in 0..50 {
+            measurement.measure_warmup_sample(0.1 * i as f64, i % 3, Complex64::new(1.0, 0.0), 9.0);
+        }
+        // τ on both sides of τ_fit, complex phases, order-dependent energies.
+        for i in 0..300 {
+            let x = i as f64;
+            let tau = max_tau * (0.618 * x).fract();
+            let phase = Complex64::from_polar(1.0, 0.37 * x);
+            measurement.measure_sample(tau, i % 5, phase, -1.0 + 0.3 * (0.11 * x).sin());
+        }
+        let data = measurement.into_output();
+        let diagnostics = data.diagnostics()[0].clone();
+        assert_eq!((diagnostics.chain, diagnostics.warmup_cycles), (7, 50));
+        assert_eq!(diagnostics.measured_cycles, 300);
+        let fields = TRACE_FIELDS.len();
+        let count: f64 = diagnostics.trace.sums().iter().step_by(fields).sum();
+        assert_eq!(count, 350.0);
+
+        let report = summarize(data, 0.0, 0.0, max_tau, tau_fit, true).unwrap();
+        let level = &diagnostics.blocking.levels()[0];
+        assert_eq!(level.n, 300);
+        let close = |a: f64, b: f64| (a - b).abs() <= 1.0e-12 * b.abs();
+        assert!(close(level.sum[2] / level.sum[3], report.e0_thermo.mean));
+        assert!(close(level.sum[1] / level.n as f64, report.sign.mean));
+        assert!(close(level.sum[0] / level.n as f64, report.mean_order.mean));
+        // Some samples fall outside the fit window, so b is not just Re(phase).
+        assert!(level.sum[3] != level.sum[1]);
     }
 }

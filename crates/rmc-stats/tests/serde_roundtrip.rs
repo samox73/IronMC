@@ -2,8 +2,9 @@
 
 use nalgebra::DVector;
 use rmc_stats::{
-    Accumulator, ScalarAutocorrelation, ScalarBatchMeans, ScalarBlockMeans, ScalarCovariance,
-    ScalarJackknife, ScalarMoments, VectorCovariance, VectorMoments, WeightedScalarMoments,
+    Accumulator, Blocking, LogTrace, ScalarAutocorrelation, ScalarBatchMeans, ScalarBlockMeans,
+    ScalarCovariance, ScalarJackknife, ScalarMoments, VectorCovariance, VectorMoments,
+    WeightedScalarMoments,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -115,4 +116,26 @@ fn serde_round_trips_vector_covariance() {
     assert_eq!(restored, covariance);
     assert_eq!(restored.count(), 2);
     assert_eq!(restored.dimension(), 2);
+}
+
+#[test]
+fn serde_round_trips_blocking_and_log_trace() {
+    let mut blocking = Blocking::new(2).unwrap();
+    let mut trace = LogTrace::new(2).unwrap();
+    for cycle in 0..5_u64 {
+        // Dyadic values: serde_json's default float parsing is not bit-exact in general.
+        let sample = [cycle as f64, 0.25 * (cycle * cycle) as f64];
+        blocking.push(&sample);
+        trace.add(cycle, &sample);
+    }
+    let restored: Blocking = round_trip(&blocking);
+    assert_eq!(restored, blocking);
+    // The unpaired fifth value survives: a sixth completes the pair identically.
+    let (mut a, mut b) = (blocking, restored);
+    a.push(&[1.0, 2.0]);
+    b.push(&[1.0, 2.0]);
+    assert_eq!(a, b);
+
+    let restored: LogTrace = round_trip(&trace);
+    assert_eq!(restored, trace);
 }

@@ -18,7 +18,10 @@ use crate::model::Model;
 use crate::updates::{update_set, update_set_fixed_tau};
 use crate::weight;
 
+// Unknown keys are an error: a misspelled optional key would otherwise run
+// with its default and nobody would notice.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DiagConfig {
     /// Fictitious chemical-potential shift. It cancels from fixed-τ estimates.
     pub mu: f64,
@@ -74,22 +77,27 @@ impl Default for DiagConfig {
 }
 
 impl DiagConfig {
-    fn validate(&self) -> Result<()> {
-        if !self.mu.is_finite()
-            || !self.max_tau.is_finite()
-            || self.max_tau <= 0.0
-            || !self.tau_fit.is_finite()
-            || self.tau_fit < 0.0
-            || self.num_bins < 2
-            || self.min_order != 0
-            || self.max_order == 0
-            || self.max_steps == 0
-            || self.steps_per_cycle == 0
-            || self.n_batches < 2
-            || !self.end_time_margin_secs.is_finite()
-            || self.end_time_margin_secs < 0.0
-        {
-            return Err(RmcError::InvalidArgument("invalid DiagConfig".to_string()));
+    /// Check the config as the slotmap engine ([`run_leg`]) needs it, naming
+    /// the offending field. Public so a config can be rejected before a job
+    /// is queued, by the same rule the run applies.
+    pub fn validate(&self) -> Result<()> {
+        let checks = [
+            (self.mu.is_finite(), "mu must be finite"),
+            (self.max_tau.is_finite() && self.max_tau > 0.0, "max_tau must be finite and > 0"),
+            (self.tau_fit.is_finite() && self.tau_fit >= 0.0, "tau_fit must be finite and >= 0"),
+            (self.num_bins >= 2, "num_bins must be >= 2"),
+            (self.min_order == 0, "min_order must be 0"),
+            (self.max_order > 0, "max_order must be > 0"),
+            (self.max_steps > 0, "max_steps must be > 0"),
+            (self.steps_per_cycle > 0, "steps_per_cycle must be > 0"),
+            (self.n_batches >= 2, "n_batches must be >= 2"),
+            (
+                self.end_time_margin_secs.is_finite() && self.end_time_margin_secs >= 0.0,
+                "end_time_margin_secs must be finite and >= 0",
+            ),
+        ];
+        if let Some((_, message)) = checks.iter().find(|(ok, _)| !ok) {
+            return Err(RmcError::InvalidArgument(format!("invalid DiagConfig: {message}")));
         }
         // The estimator windows select histogram bins by their centers (the last
         // sits at max_tau·(1 − 1/(2·num_bins))), so tau_fit must leave at least
@@ -220,7 +228,7 @@ pub fn run_leg(
     let expected_samples = cfg.max_steps.div_ceil(cfg.steps_per_cycle) as usize;
     let build_cfg = cfg.clone();
     let build_model = model.clone();
-    let runner = Runner::new(SeedSource::new(cfg.seed), move |_chain| {
+    let runner = Runner::new(SeedSource::new(cfg.seed), move |chain: ChainId| {
         let mut diagram = Diagram::new(
             build_cfg.mu,
             build_cfg.p_ext,
@@ -250,7 +258,9 @@ pub fn run_leg(
             build_cfg.n_batches,
             expected_samples,
             build_cfg.max_tau,
-        );
+            build_cfg.tau_fit,
+        )
+        .with_diagnostics(chain.0);
         (diagram, kernel, measurement)
     })
     .chains(chains)

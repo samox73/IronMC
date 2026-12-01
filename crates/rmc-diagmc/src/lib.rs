@@ -1,5 +1,7 @@
 //! Model-agnostic imaginary-time diagrammatic Monte Carlo.
 
+#[cfg(feature = "hdf5")]
+pub mod diagnostics_h5;
 pub mod diagram;
 pub mod measure;
 pub mod model;
@@ -7,8 +9,13 @@ pub mod run;
 pub mod updates;
 pub mod weight;
 
+#[cfg(feature = "hdf5")]
+pub use diagnostics_h5::{DiagnosticsAttrs, diagnostics_h5};
 pub use diagram::{Diagram, Vertex};
-pub use measure::{DiagMeasurement, Estimate, GreenFunction, MeasurementData, Report, summarize};
+pub use measure::{
+    ChainDiagnostics, DiagMeasurement, Estimate, GreenFunction, MeasurementData, Report,
+    first_fit_bin, summarize,
+};
 pub use model::{FrohlichModel, Model};
 pub use run::{DiagConfig, SlotmapLeg, run, run_leg, run_seeds};
 pub use updates::{DiagUpdate, update_set, update_set_fixed_tau};

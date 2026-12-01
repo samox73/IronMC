@@ -1522,3 +1522,225 @@ fn validate_dimension(dimension: usize) -> Result<()> {
     }
     Ok(())
 }
+
+/// Raw moments of the values at one level of a [`Blocking`] hierarchy.
+///
+/// Matrices are `dim × dim`, row-major. `lag` pairs each value with its successor, so together
+/// with `first` and `last` it gives the lag-1 autocovariance of any linear projection.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockingLevel {
+    /// Number of values at this level.
+    pub n: u64,
+    /// `Σ x`.
+    pub sum: Vec<f64>,
+    /// `Σ x xᵀ`.
+    pub outer: Vec<f64>,
+    /// `Σ x_i x_{i+1}ᵀ`.
+    pub lag: Vec<f64>,
+    /// First value.
+    pub first: Vec<f64>,
+    /// Last value.
+    pub last: Vec<f64>,
+    /// Unpaired value waiting for its partner.
+    pending: Option<Vec<f64>>,
+}
+
+impl BlockingLevel {
+    fn new(dim: usize) -> Self {
+        Self {
+            n: 0,
+            sum: vec![0.0; dim],
+            outer: vec![0.0; dim * dim],
+            lag: vec![0.0; dim * dim],
+            first: vec![0.0; dim],
+            last: vec![0.0; dim],
+            pending: None,
+        }
+    }
+}
+
+/// Online multivariate Flyvbjerg–Petersen blocking accumulator.
+///
+/// Level 0 holds the pushed samples; level `k` holds the averages of consecutive pairs of level
+/// `k − 1`, i.e. block means of `2^k` samples. Each level stores multivariate raw moments, so the
+/// blocking analysis of *any* linear combination `wᵀx` can be done afterwards without the
+/// samples: its level-`k` variance is `wᵀ outer w / n − (wᵀ sum / n)²`. A ratio estimator is
+/// covered through its delta-method linearization, which is such a combination.
+///
+/// Merging adds the moments level by level and drops unpaired values and pairs across the merge
+/// boundary, the same convention as [`ScalarBatchMeans`]. A merged accumulator keeps `first` of
+/// the left and `last` of the right operand, so the lag-1 centring that uses them is exact only
+/// for unmerged (single-chain) accumulators.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blocking {
+    dim: usize,
+    levels: Vec<BlockingLevel>,
+}
+
+impl Blocking {
+    /// Create an empty accumulator for `dim`-component samples.
+    pub fn new(dim: usize) -> Result<Self> {
+        validate_dimension(dim)?;
+        Ok(Self {
+            dim,
+            levels: Vec::new(),
+        })
+    }
+
+    /// Sample dimension.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Levels populated so far, finest first.
+    pub fn levels(&self) -> &[BlockingLevel] {
+        &self.levels
+    }
+
+    /// Add one sample. Amortized `O(dim²)`. Panics if `x.len() != dim`.
+    pub fn push(&mut self, x: &[f64]) {
+        assert_eq!(
+            x.len(),
+            self.dim,
+            "sample dimension must match accumulator dimension"
+        );
+        let dim = self.dim;
+        let mut value = x.to_vec();
+        for k in 0.. {
+            if k == self.levels.len() {
+                self.levels.push(BlockingLevel::new(dim));
+            }
+            let level = &mut self.levels[k];
+            level.n += 1;
+            for i in 0..dim {
+                level.sum[i] += value[i];
+                for j in 0..dim {
+                    level.outer[i * dim + j] += value[i] * value[j];
+                    if level.n > 1 {
+                        level.lag[i * dim + j] += level.last[i] * value[j];
+                    }
+                }
+            }
+            if level.n == 1 {
+                level.first.copy_from_slice(&value);
+            }
+            level.last.copy_from_slice(&value);
+            let Some(partner) = level.pending.take() else {
+                level.pending = Some(value);
+                return;
+            };
+            for (v, p) in value.iter_mut().zip(&partner) {
+                *v = 0.5 * (p + *v);
+            }
+        }
+    }
+}
+
+impl Merge for Blocking {
+    fn merge(mut self, mut other: Self) -> Self {
+        assert_eq!(
+            self.dim, other.dim,
+            "cannot merge blocking accumulators with different dimensions"
+        );
+        if self.levels.len() < other.levels.len() {
+            self.levels
+                .resize(other.levels.len(), BlockingLevel::new(self.dim));
+        }
+        other
+            .levels
+            .resize(self.levels.len(), BlockingLevel::new(self.dim));
+        for (lhs, rhs) in self.levels.iter_mut().zip(other.levels) {
+            if lhs.n == 0 {
+                lhs.first = rhs.first;
+            }
+            if rhs.n > 0 {
+                lhs.last = rhs.last;
+            }
+            lhs.n += rhs.n;
+            for (a, b) in lhs.sum.iter_mut().zip(&rhs.sum) {
+                *a += b;
+            }
+            for (a, b) in lhs.outer.iter_mut().zip(&rhs.outer) {
+                *a += b;
+            }
+            for (a, b) in lhs.lag.iter_mut().zip(&rhs.lag) {
+                *a += b;
+            }
+            lhs.pending = None;
+        }
+        self
+    }
+}
+
+/// Trace blocks per octave of cycles in a [`LogTrace`].
+pub const TRACE_BLOCKS_PER_OCTAVE: usize = 8;
+
+/// Log-binned record of per-cycle values: block sums whose blocks are short at the start of a
+/// run and grow in proportion to the elapsed cycles, so an initial transient is resolved without
+/// knowing the run length in advance.
+///
+/// With `m =` [`TRACE_BLOCKS_PER_OCTAVE`], cycle `c = 0, 1, …` lies in octave
+/// `j = ⌊log2(c + 1)⌋` and sub-block `s = ⌊(c + 1 − 2^j) m / 2^j⌋`, block index `j m + s`. Each
+/// block covers a contiguous cycle range; octaves shorter than `m` cycles leave some indices
+/// empty.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogTrace {
+    fields: usize,
+    sums: Vec<f64>,
+}
+
+impl LogTrace {
+    /// Create an empty trace with `fields` values per cycle.
+    pub fn new(fields: usize) -> Result<Self> {
+        validate_dimension(fields)?;
+        Ok(Self {
+            fields,
+            sums: Vec::new(),
+        })
+    }
+
+    /// Values per cycle.
+    pub fn fields(&self) -> usize {
+        self.fields
+    }
+
+    /// Block sums, row-major: `index · fields + field`. Grows by whole blocks.
+    pub fn sums(&self) -> &[f64] {
+        &self.sums
+    }
+
+    /// Add the values of `cycle` to its block. Panics if `values.len() != fields`.
+    pub fn add(&mut self, cycle: u64, values: &[f64]) {
+        assert_eq!(
+            values.len(),
+            self.fields,
+            "value count must match the trace's fields"
+        );
+        let start = Self::block_index(cycle) * self.fields;
+        if self.sums.len() < start + self.fields {
+            self.sums.resize(start + self.fields, 0.0);
+        }
+        for (sum, value) in self.sums[start..].iter_mut().zip(values) {
+            *sum += value;
+        }
+    }
+
+    /// Block index of `cycle`.
+    pub fn block_index(cycle: u64) -> usize {
+        let m = TRACE_BLOCKS_PER_OCTAVE as u64;
+        // Integer log: floating-point log2 is off by one at exact powers of two.
+        let j = (cycle + 1).ilog2();
+        let s = ((cycle + 1 - (1 << j)) * m) >> j;
+        (u64::from(j) * m + s) as usize
+    }
+
+    /// First cycle of block `index` (for an empty index: of the next non-empty block).
+    pub fn block_start(index: usize) -> u64 {
+        let m = TRACE_BLOCKS_PER_OCTAVE as u64;
+        let (j, s) = (index as u64 / m, index as u64 % m);
+        (1 << j) - 1 + (s << j).div_ceil(m)
+    }
+}

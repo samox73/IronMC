@@ -18,8 +18,8 @@ IronMC is a small, fast engine for reproducible Markov-chain Monte Carlo in Rust
 - **Metropolis with correct proposal ratios.** `WeightedUpdateSet` selects updates by weight and folds proposal-selection ratios into the acceptance (see [Choosing update ratios](#choosing-update-ratios)). Updates can report a move as *impossible*, which is counted separately from rejection.
 - **Reproducible parallel chains.** `SeedSource` derives one xoshiro256++ stream per `ChainId` from a master seed. Chain ids are data, not thread ids, so rayon scheduling never changes which stream a chain gets.
 - **Typed results and merging.** Measurements return typed outputs by ownership (tuples compose). The `Merge` trait reduces per-chain outputs into one result.
-- **Long runs.** A separate warmup phase, per-step/cycle/checkpoint callbacks with early stop, a wall-clock deadline (`WithDeadline`), bit-identical checkpoint/resume (`Runner::run_resumable`), and chain-id offsets for multi-process runs that merge exactly as one big run.
-- **Statistics.** Mergeable accumulators (moments, weighted moments, covariance, autocorrelation, batch and block means, jackknife) and `BinnedScalar`, a drop-in measurement with block-jackknife error bars.
+- **Long runs.** A separate warmup phase (observable through `Measurement::measure_warmup`, which records but never feeds the estimators), per-step/cycle/checkpoint callbacks with early stop, a wall-clock deadline (`WithDeadline`), bit-identical checkpoint/resume (`Runner::run_resumable`), and chain-id offsets for multi-process runs that merge exactly as one big run.
+- **Statistics.** Mergeable accumulators (moments, weighted moments, covariance, autocorrelation, batch and block means, jackknife, multivariate Flyvbjerg–Petersen blocking moments, a log-binned trace for warmup analysis) and `BinnedScalar`, a drop-in measurement with block-jackknife error bars.
 - **Batteries.** Grids, interpolation and quadrature, versioned JSON checkpoint envelopes, `indicatif` progress bars, and `rmc-diagmc`, an imaginary-time diagrammatic MC engine behind a `Model` trait.
 
 ## Crates
@@ -33,7 +33,7 @@ The framework crates live directly under `crates/`:
 | `rmc-grids` | one- and multi-dimensional grids for sampling, binning, and interpolation |
 | `rmc-numeric` | interpolation and quadrature on `rmc-grids` grids |
 | `rmc-io` | versioned checkpoint/restart envelopes around serde payloads |
-| `rmc-diagmc` | imaginary-time diagrammatic MC engine: diagram state, updates, and estimators behind a `Model` trait |
+| `rmc-diagmc` | imaginary-time diagrammatic MC engine: diagram state, updates, and estimators behind a `Model` trait; optional per-chain diagnostics (warmup trace, blocking moments) with an HDF5 writer behind the `hdf5` feature |
 | `rmc` | facade with feature-gated re-exports of `rmc-core` and the batteries |
 
 Example applications built on the framework live under [`crates/apps/`](crates/apps/README.md). They double as the perf-regression fixtures.

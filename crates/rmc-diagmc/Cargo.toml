@@ -6,7 +6,13 @@ rust-version.workspace = true
 description = "Generic imaginary-time diagrammatic Monte Carlo"
 license.workspace = true
 
+[features]
+# HDF5 serialization of per-chain diagnostics (pure Rust, no C libhdf5).
+hdf5 = ["dep:hdf5-pure"]
+
 [dependencies]
+# Young crate: exact pin, upgrade deliberately.
+hdf5-pure = { version = "=0.47.0", optional = true }
 indicatif.workspace = true
 log.workspace = true
 nalgebra = { workspace = true, features = ["serde-serialize"] }

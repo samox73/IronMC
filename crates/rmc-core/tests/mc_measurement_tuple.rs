@@ -100,3 +100,49 @@ fn tuple_outputs_merge_for_runner() {
 
     assert_eq!(report.output, (6_u64, 10_i64));
 }
+
+/// Counts warmup and measured cycles separately.
+#[derive(Default)]
+struct WarmupCount {
+    warmup: u64,
+    measured: u64,
+}
+
+impl Measurement<i64> for WarmupCount {
+    type Output = (u64, u64);
+
+    fn measure(&mut self, _state: &i64) {
+        self.measured += 1;
+    }
+
+    fn measure_warmup(&mut self, _state: &i64) {
+        self.warmup += 1;
+    }
+
+    fn finish(self) -> Self::Output {
+        (self.warmup, self.measured)
+    }
+}
+
+#[test]
+fn runner_warmup_reaches_measure_warmup_only() {
+    let warmup = SimulationParams {
+        max_steps: 14,
+        steps_per_cycle: 2,
+        cycles_per_check: 0,
+    };
+    let report = Runner::new(SeedSource::new(1), |_chain: ChainId| {
+        let kernel = MetropolisKernel::new(SingleUpdateSet::new(Increment));
+        (
+            0_i64,
+            kernel,
+            (WarmupCount::default(), SampleCount::default()),
+        )
+    })
+    .warmup(warmup)
+    .run(params())
+    .unwrap();
+    // 14 warmup steps at 2 per cycle, forwarded through the tuple; an implementor without the
+    // hook (`SampleCount`) sees the 3 measured cycles only.
+    assert_eq!(report.output, ((7_u64, 3_u64), 3_u64));
+}

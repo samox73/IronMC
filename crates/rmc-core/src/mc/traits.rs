@@ -97,6 +97,12 @@ pub trait Measurement<State> {
     type Output;
 
     fn measure(&mut self, state: &State);
+
+    /// Observe one warmup cycle. [`Runner`](crate::mc::Runner) calls this instead of `measure`
+    /// while warming up; the default ignores the state. Override it only to *record* the
+    /// approach to stationarity: warmup states must not enter the estimators.
+    fn measure_warmup(&mut self, _state: &State) {}
+
     fn finish(self) -> Self::Output;
 }
 
@@ -107,6 +113,10 @@ macro_rules! impl_measurement_tuple {
 
             fn measure(&mut self, state: &State) {
                 $(self.$idx.measure(state);)+
+            }
+
+            fn measure_warmup(&mut self, state: &State) {
+                $(self.$idx.measure_warmup(state);)+
             }
 
             fn finish(self) -> Self::Output {
