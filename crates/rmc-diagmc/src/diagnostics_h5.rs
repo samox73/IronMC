@@ -13,6 +13,9 @@
 //! | `blocking/{sum,first,last}` | f64 `(C, K, 4)` | per level: `Σx`, first, last value |
 //! | `blocking/{outer,lag}` | f64 `(C, K, 4, 4)` | per level: `Σ x xᵀ`, `Σ x_i x_{i+1}ᵀ` |
 //!
+//! `blocking/*` covers legs `blocking_first_leg..=leg` (a root attribute; files written before
+//! it existed cover their own leg only); everything else covers the file's own leg.
+//!
 //! [`DiagnosticsAttrs`] become root attributes. Only compact group storage is written, so no
 //! group may get more than 8 children: add a group rather than a ninth dataset.
 
@@ -30,6 +33,9 @@ pub struct DiagnosticsAttrs {
     pub chain_offset: u64,
     /// Run-global cycle at which this leg started; the attribute is omitted when unknown.
     pub leg_start_cycle: Option<u64>,
+    /// Leg in which the blocking accumulators were started: `leg` unless they were continued
+    /// from earlier legs, in which case `blocking/*` covers legs `blocking_first_leg..=leg`.
+    pub blocking_first_leg: u64,
     /// Configured warmup length of the whole run, in cycles.
     pub warmup_cycles: u64,
     pub steps_per_cycle: u64,
@@ -137,6 +143,10 @@ pub fn diagnostics_h5(data: &MeasurementData, attrs: &DiagnosticsAttrs) -> Resul
     if let Some(cycle) = attrs.leg_start_cycle {
         file.set_attr("leg_start_cycle", AttrValue::U64(cycle));
     }
+    file.set_attr(
+        "blocking_first_leg",
+        AttrValue::U64(attrs.blocking_first_leg),
+    );
     file.set_attr("warmup_cycles", AttrValue::U64(attrs.warmup_cycles));
     file.set_attr("steps_per_cycle", AttrValue::U64(attrs.steps_per_cycle));
     file.set_attr("first_fit_bin", AttrValue::U64(attrs.first_fit_bin));

@@ -13,8 +13,8 @@ pub mod weight;
 pub use diagnostics_h5::{DiagnosticsAttrs, diagnostics_h5};
 pub use diagram::{Diagram, Vertex};
 pub use measure::{
-    ChainDiagnostics, DiagMeasurement, Estimate, GreenFunction, MeasurementData, Report,
-    first_fit_bin, summarize,
+    BlockingState, ChainDiagnostics, DiagMeasurement, Estimate, GreenFunction, MeasurementData,
+    Report, first_fit_bin, summarize,
 };
 pub use model::{FrohlichModel, Model};
 pub use run::{DiagConfig, SlotmapLeg, run, run_leg, run_seeds};

@@ -13,6 +13,7 @@ use rmc_core::{Result, RmcError};
 use serde::{Deserialize, Serialize};
 
 use crate::diagram::Diagram;
+use crate::measure::BlockingState;
 use crate::measure::{DiagMeasurement, MeasurementData, Report, summarize};
 use crate::model::Model;
 use crate::updates::{update_set, update_set_fixed_tau};
@@ -83,8 +84,14 @@ impl DiagConfig {
     pub fn validate(&self) -> Result<()> {
         let checks = [
             (self.mu.is_finite(), "mu must be finite"),
-            (self.max_tau.is_finite() && self.max_tau > 0.0, "max_tau must be finite and > 0"),
-            (self.tau_fit.is_finite() && self.tau_fit >= 0.0, "tau_fit must be finite and >= 0"),
+            (
+                self.max_tau.is_finite() && self.max_tau > 0.0,
+                "max_tau must be finite and > 0",
+            ),
+            (
+                self.tau_fit.is_finite() && self.tau_fit >= 0.0,
+                "tau_fit must be finite and >= 0",
+            ),
             (self.num_bins >= 2, "num_bins must be >= 2"),
             (self.min_order == 0, "min_order must be 0"),
             (self.max_order > 0, "max_order must be > 0"),
@@ -97,7 +104,9 @@ impl DiagConfig {
             ),
         ];
         if let Some((_, message)) = checks.iter().find(|(ok, _)| !ok) {
-            return Err(RmcError::InvalidArgument(format!("invalid DiagConfig: {message}")));
+            return Err(RmcError::InvalidArgument(format!(
+                "invalid DiagConfig: {message}"
+            )));
         }
         // The estimator windows select histogram bins by their centers (the last
         // sits at max_tau·(1 − 1/(2·num_bins))), so tau_fit must leave at least
@@ -155,7 +164,7 @@ pub struct SlotmapLeg {
 }
 
 pub fn run(model: Arc<dyn Model>, cfg: DiagConfig) -> Result<Report> {
-    Ok(run_leg(model, cfg, 0, None)?.report)
+    Ok(run_leg(model, cfg, 0, None, None)?.report)
 }
 
 /// [`run`] under `seeds` consecutive master seeds (`cfg.seed`, `cfg.seed + 1`, ...), one thread
@@ -185,11 +194,14 @@ pub fn run_seeds(model: Arc<dyn Model>, cfg: &DiagConfig, seeds: u64) -> Result<
 /// `Some`, warmup is skipped and the chains continue from where they stopped).
 /// Rank `r` passes `chain_offset = r * cfg.chains`; the resulting `N * chains`
 /// streams are all distinct, so merging the ranks equals one big run.
+/// `blocking` is the previous leg's `data.blocking_state()`: with it the
+/// diagnostics' blocking accumulators continue across the leg boundary.
 pub fn run_leg(
     model: Arc<dyn Model>,
     cfg: DiagConfig,
     chain_offset: u64,
     resume: Option<Vec<(Diagram, DefaultRng)>>,
+    blocking: Option<BlockingState>,
 ) -> Result<SlotmapLeg> {
     cfg.validate()?;
     let deadline = slurm_deadline(cfg.end_time_margin_secs)?;
@@ -260,7 +272,8 @@ pub fn run_leg(
             build_cfg.max_tau,
             build_cfg.tau_fit,
         )
-        .with_diagnostics(chain.0);
+        .with_diagnostics(chain.0)
+        .continue_blocking(blocking.as_ref());
         (diagram, kernel, measurement)
     })
     .chains(chains)

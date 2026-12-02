@@ -17,6 +17,7 @@ fn attrs(cfg: &DiagConfig, leg_start_cycle: Option<u64>) -> DiagnosticsAttrs {
         leg: 0,
         chain_offset: 3,
         leg_start_cycle,
+        blocking_first_leg: 0,
         warmup_cycles: cfg.warmup_steps / cfg.steps_per_cycle,
         steps_per_cycle: cfg.steps_per_cycle,
         first_fit_bin: first_fit_bin(cfg.num_bins, cfg.max_tau, cfg.tau_fit) as u64,
@@ -43,7 +44,7 @@ fn slotmap_leg_diagnostics_round_trip() {
         ..DiagConfig::default()
     };
     let model: Arc<dyn Model> = Arc::new(FrohlichModel::new(1.0));
-    let leg = run_leg(model, cfg.clone(), 3, None).unwrap();
+    let leg = run_leg(model, cfg.clone(), 3, None, None).unwrap();
     let chains = leg.data.diagnostics();
     assert_eq!(chains.len(), 3);
     for (local, chain) in chains.iter().enumerate() {

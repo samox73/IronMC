@@ -148,10 +148,22 @@ pub struct MeasurementData {
     diagnostics: Vec<ChainDiagnostics>,
 }
 
+/// Blocking accumulators by global chain id: what one leg of a checkpointed
+/// run hands to the next, so blocks continue across the leg boundary.
+pub type BlockingState = std::collections::BTreeMap<u64, Blocking>;
+
 impl MeasurementData {
     /// Records of the chains that ran with diagnostics, in merge order.
     pub fn diagnostics(&self) -> &[ChainDiagnostics] {
         &self.diagnostics
+    }
+
+    /// The chains' blocking accumulators, for [`DiagMeasurement::continue_blocking`].
+    pub fn blocking_state(&self) -> BlockingState {
+        self.diagnostics
+            .iter()
+            .map(|chain| (chain.chain, chain.blocking.clone()))
+            .collect()
     }
 }
 
@@ -229,6 +241,19 @@ impl DiagMeasurement {
             trace: LogTrace::new(TRACE_FIELDS.len()).expect("non-zero field count"),
             blocking: Blocking::new(BLOCKING_OBSERVABLES.len()).expect("non-zero dimension"),
         });
+        self
+    }
+
+    /// Continue this chain's blocking accumulator from an earlier leg instead
+    /// of starting empty (call after [`Self::with_diagnostics`]). With it, the
+    /// blocking moments of a run split into legs equal those of an
+    /// uninterrupted run. A chain missing from `state` starts empty.
+    pub fn continue_blocking(mut self, state: Option<&BlockingState>) -> Self {
+        if let (Some(diagnostics), Some(state)) = (&mut self.diagnostics, state)
+            && let Some(blocking) = state.get(&diagnostics.chain)
+        {
+            diagnostics.blocking = blocking.clone();
+        }
         self
     }
 
@@ -705,7 +730,13 @@ mod tests {
         let counts: Vec<_> = data.batches.iter().map(|batch| batch.count).collect();
         assert_eq!(counts, vec![20, 20, 22, 10, 10, 10, 10, 10, 10, 10]);
         assert!(data.batches.iter().all(|batch| batch.hist.len() == 4));
-        assert!(data.add_leg(MeasurementData { batches: vec![], diagnostics: vec![] }).is_err());
+        assert!(
+            data.add_leg(MeasurementData {
+                batches: vec![],
+                diagnostics: vec![]
+            })
+            .is_err()
+        );
     }
 
     /// Level-0 diagnostics sums reproduce the batch estimators exactly (same
@@ -745,5 +776,44 @@ mod tests {
         assert!(close(level.sum[0] / level.n as f64, report.mean_order.mean));
         // Some samples fall outside the fit window, so b is not just Re(phase).
         assert!(level.sum[3] != level.sum[1]);
+    }
+
+    /// Two legs with the blocking state handed over equal one uninterrupted
+    /// run at every level; without the hand-over the deep levels are lost.
+    #[test]
+    fn continue_blocking_equals_uninterrupted_run() {
+        use crate::model::FrohlichModel;
+
+        let model = std::sync::Arc::new(FrohlichModel::new(1.0));
+        let new = || DiagMeasurement::new(model.clone(), 8, 4, 300, 4.0, 2.2).with_diagnostics(7);
+        let feed = |measurement: &mut DiagMeasurement, range: std::ops::Range<usize>| {
+            for i in range {
+                let x = i as f64;
+                let phase = Complex64::from_polar(1.0, 0.37 * x);
+                measurement.measure_sample(
+                    4.0 * (0.618 * x).fract(),
+                    i % 5,
+                    phase,
+                    (0.11 * x).sin(),
+                );
+            }
+        };
+        let mut full = new();
+        feed(&mut full, 0..300);
+        let full = full.into_output().blocking_state();
+
+        // 131 is odd, so every level has an unpaired value at the boundary.
+        let mut leg1 = new();
+        feed(&mut leg1, 0..131);
+        let state = leg1.into_output().blocking_state();
+        let mut leg2 = new().continue_blocking(Some(&state));
+        feed(&mut leg2, 131..300);
+        assert_eq!(leg2.into_output().blocking_state(), full);
+
+        let mut restarted = new();
+        feed(&mut restarted, 131..300);
+        assert!(
+            restarted.into_output().blocking_state()[&7].levels().len() < full[&7].levels().len()
+        );
     }
 }

@@ -34,14 +34,14 @@ fn config(chains: u64, max_steps: u64) -> DiagConfig {
 #[test]
 fn offset_split_runs_merge_bit_identically() {
     let model: Arc<dyn Model> = Arc::new(FrohlichModel::new(1.0));
-    let full = run_leg(model.clone(), config(4, 4000), 0, None).unwrap();
+    let full = run_leg(model.clone(), config(4, 4000), 0, None, None).unwrap();
     assert!(
         full.report.mean_order.mean > 0.05,
         "walk never left order 0"
     );
 
-    let rank0 = run_leg(model.clone(), config(2, 4000), 0, None).unwrap();
-    let rank1 = run_leg(model.clone(), config(2, 4000), 2, None).unwrap();
+    let rank0 = run_leg(model.clone(), config(2, 4000), 0, None, None).unwrap();
+    let rank1 = run_leg(model.clone(), config(2, 4000), 2, None, None).unwrap();
 
     // Concatenate per-chain batch lists in global chain order (rank 0 then rank
     // 1) — the fixed order that makes an offset-split identical to one big run.
@@ -64,11 +64,20 @@ fn offset_split_runs_merge_bit_identically() {
 #[test]
 fn resumed_legs_match_uninterrupted_run() {
     let model: Arc<dyn Model> = Arc::new(FrohlichModel::new(1.0));
-    let full = run_leg(model.clone(), config(4, 4000), 0, None).unwrap();
+    let full = run_leg(model.clone(), config(4, 4000), 0, None, None).unwrap();
 
-    let leg1 = run_leg(model.clone(), config(4, 2000), 0, None).unwrap();
+    let leg1 = run_leg(model.clone(), config(4, 2000), 0, None, None).unwrap();
     assert!(leg1.complete);
-    let leg2 = run_leg(model.clone(), config(4, 2000), 0, Some(leg1.chains.clone())).unwrap();
+    let leg2 = run_leg(
+        model.clone(),
+        config(4, 2000),
+        0,
+        Some(leg1.chains.clone()),
+        Some(leg1.data.blocking_state()),
+    )
+    .unwrap();
+    // The blocking accumulators continue across the leg boundary.
+    assert_eq!(leg2.data.blocking_state(), full.data.blocking_state());
     assert_eq!(leg1.steps_done + leg2.steps_done, full.steps_done);
 
     // Bit-identical trajectory: every chain's final Diagram (vertices, momenta,
@@ -109,8 +118,17 @@ fn resumed_legs_match_uninterrupted_run() {
     // Guards: a resume whose chain count differs from the config fails loudly,
     // and a multi-rank (offset) run must pin `chains` (no `chains = 0`).
     let mismatched = config(2, 2000);
-    assert!(run_leg(model.clone(), mismatched, 0, Some(leg1.chains.clone())).is_err());
+    assert!(
+        run_leg(
+            model.clone(),
+            mismatched,
+            0,
+            Some(leg1.chains.clone()),
+            None
+        )
+        .is_err()
+    );
     let mut auto = config(0, 2000);
     auto.chains = 0;
-    assert!(run_leg(model, auto, 2, None).is_err());
+    assert!(run_leg(model, auto, 2, None, None).is_err());
 }
