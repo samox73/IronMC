@@ -62,10 +62,10 @@ fn slotmap_leg_diagnostics_round_trip() {
     assert_eq!(shape(&file, "trace/start"), [t]);
     assert_eq!(shape(&file, "blocking/n"), [c, k]);
     for name in ["sum", "first", "last"] {
-        assert_eq!(shape(&file, &format!("blocking/{name}")), [c, k, 4]);
+        assert_eq!(shape(&file, &format!("blocking/{name}")), [c, k, 8]);
     }
     for name in ["outer", "lag"] {
-        assert_eq!(shape(&file, &format!("blocking/{name}")), [c, k, 4, 4]);
+        assert_eq!(shape(&file, &format!("blocking/{name}")), [c, k, 8, 8]);
     }
 
     assert_eq!(
@@ -82,8 +82,8 @@ fn slotmap_leg_diagnostics_round_trip() {
     for (local, chain) in chains.iter().enumerate() {
         let level = &chain.blocking.levels()[0];
         assert_eq!(n[local * k as usize], 2000);
-        assert_eq!(sum[local * k as usize * 4..][..4], level.sum[..]);
-        assert_eq!(lag[local * k as usize * 16..][..16], level.lag[..]);
+        assert_eq!(sum[local * k as usize * 8..][..8], level.sum[..]);
+        assert_eq!(lag[local * k as usize * 64..][..64], level.lag[..]);
     }
     let trace = file.dataset("trace/sums").unwrap().read_f64().unwrap();
     assert_eq!(trace.iter().step_by(7).sum::<f64>(), 3.0 * 2100.0);
@@ -96,6 +96,12 @@ fn slotmap_leg_diagnostics_round_trip() {
     assert_eq!(root["first_fit_bin"], AttrValue::U64(16));
     assert_eq!(root["code"].as_str(), Some("test"));
     assert!(!root.contains_key("leg_start_cycle"));
+    // Slotmap chains block the sub-counts too: 4 + 3 + one Fröhlich branch.
+    let observables = &file.group("blocking").unwrap().attrs().unwrap()["observables"];
+    assert!(
+        format!("{observables:?}").contains("n_nu0"),
+        "{observables:?}"
+    );
     let fields = &file.group("trace").unwrap().attrs().unwrap()["fields"];
     assert!(format!("{fields:?}").contains("re_phase"), "{fields:?}");
 }

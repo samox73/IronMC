@@ -117,6 +117,38 @@ pub fn first_fit_bin(num_bins: usize, max_tau: f64, tau_fit: f64) -> usize {
 pub const TRACE_FIELDS: [&str; 7] = ["count", "order", "re_phase", "im_phase", "tau", "a", "b"];
 /// Components of [`ChainDiagnostics::blocking`], in storage order.
 pub const BLOCKING_OBSERVABLES: [&str; 4] = ["order", "re_phase", "a", "b"];
+/// Sub-counts that follow [`BLOCKING_OBSERVABLES`] in a chain recorded
+/// [`DiagMeasurement::with_sub_counts`]; one `n_nu<i>` per phonon branch
+/// comes after them. See [`sub_counts`].
+pub const SUB_COUNTS: [&str; 3] = ["n_gt_tau16", "n_gt_tau4", "n_mid"];
+
+/// Component names of a blocking accumulator of dimension `dim`.
+pub fn blocking_observables(dim: usize) -> Vec<String> {
+    let fixed = BLOCKING_OBSERVABLES.len() + SUB_COUNTS.len();
+    let names = BLOCKING_OBSERVABLES
+        .iter()
+        .chain(&SUB_COUNTS)
+        .map(|s| s.to_string());
+    names
+        .chain((0..dim.saturating_sub(fixed)).map(|nu| format!("n_nu{nu}")))
+        .take(dim)
+        .collect()
+}
+
+/// The order split into groups of arcs, in the order of [`SUB_COUNTS`] and
+/// then one count per phonon branch: arcs longer than τ/16, longer than τ/4,
+/// arcs covering τ/2, arcs of branch ν. `out.len()` is `3 + n_branches`.
+pub fn sub_counts(diagram: &Diagram, out: &mut [f64]) {
+    out.fill(0.0);
+    let tau = diagram.tau();
+    for (left, right) in diagram.arcs() {
+        let (start, end) = (diagram.v(left).tau, diagram.v(right).tau);
+        out[0] += f64::from(end - start > tau / 16.0);
+        out[1] += f64::from(end - start > tau / 4.0);
+        out[2] += f64::from(start < 0.5 * tau && 0.5 * tau < end);
+        out[SUB_COUNTS.len() + diagram.v(left).branch] += 1.0;
+    }
+}
 
 /// Per-chain record for offline warmup and error analysis. It only observes
 /// the chain: enabling it changes neither the trajectory nor any estimator.
@@ -135,7 +167,7 @@ pub struct ChainDiagnostics {
     pub measured_cycles: u64,
     /// Block sums of [`TRACE_FIELDS`] over all cycles, warmup first.
     pub trace: LogTrace,
-    /// Blocking moments of [`BLOCKING_OBSERVABLES`] over measured cycles.
+    /// Blocking moments of [`blocking_observables`] over measured cycles.
     pub blocking: Blocking,
 }
 
@@ -210,6 +242,9 @@ pub struct DiagMeasurement {
     max_tau: f64,
     first_fit_bin: usize,
     diagnostics: Option<ChainDiagnostics>,
+    /// The current cycle's blocking sample; past [`BLOCKING_OBSERVABLES`] it
+    /// holds the sub-counts, when they are recorded.
+    row: Vec<f64>,
 }
 
 impl DiagMeasurement {
@@ -229,6 +264,7 @@ impl DiagMeasurement {
             max_tau,
             first_fit_bin: first_fit_bin(num_bins, max_tau, tau_fit),
             diagnostics: None,
+            row: vec![0.0; BLOCKING_OBSERVABLES.len()],
         }
     }
 
@@ -244,14 +280,31 @@ impl DiagMeasurement {
         self
     }
 
+    /// Also block the [`sub_counts`] of each measured cycle (call after
+    /// [`Self::with_diagnostics`]). Only [`Measurement::measure`] sees the
+    /// diagram: cycles fed through [`Self::measure_sample`] record zeros.
+    pub fn with_sub_counts(mut self) -> Self {
+        if let Some(diagnostics) = &mut self.diagnostics {
+            let dim = BLOCKING_OBSERVABLES.len() + SUB_COUNTS.len() + self.model.n_branches();
+            self.row = vec![0.0; dim];
+            diagnostics.blocking = Blocking::new(dim).expect("non-zero dimension");
+        }
+        self
+    }
+
     /// Continue this chain's blocking accumulator from an earlier leg instead
-    /// of starting empty (call after [`Self::with_diagnostics`]). With it, the
-    /// blocking moments of a run split into legs equal those of an
-    /// uninterrupted run. A chain missing from `state` starts empty.
+    /// of starting empty (call last). With it, the blocking moments of a run
+    /// split into legs equal those of an uninterrupted run. A chain missing
+    /// from `state` starts empty. Panics if the state has another dimension.
     pub fn continue_blocking(mut self, state: Option<&BlockingState>) -> Self {
         if let (Some(diagnostics), Some(state)) = (&mut self.diagnostics, state)
             && let Some(blocking) = state.get(&diagnostics.chain)
         {
+            assert_eq!(
+                blocking.dim(),
+                self.row.len(),
+                "blocking state was recorded with other observables"
+            );
             diagnostics.blocking = blocking.clone();
         }
         self
@@ -290,7 +343,8 @@ impl DiagMeasurement {
             &[1.0, order, phase.re, phase.im, tau, a, b],
         );
         if measured {
-            diagnostics.blocking.push(&[order, phase.re, a, b]);
+            self.row[..4].copy_from_slice(&[order, phase.re, a, b]);
+            diagnostics.blocking.push(&self.row);
             diagnostics.measured_cycles += 1;
         } else {
             diagnostics.warmup_cycles += 1;
@@ -342,6 +396,10 @@ impl Measurement<Diagram> for DiagMeasurement {
 
     fn measure(&mut self, diagram: &Diagram) {
         let local_energy = local_energy(diagram, self.model.as_ref());
+        let base = BLOCKING_OBSERVABLES.len();
+        if self.row.len() > base {
+            sub_counts(diagram, &mut self.row[base..]);
+        }
         self.measure_sample(
             diagram.tau(),
             diagram.order,
@@ -679,6 +737,32 @@ mod tests {
         diagram.insert_arc(1.0, 3.0, q, 0);
         // Electron: 0·1 + (q²/2)·2 + 0·1 = 1; phonon: 1·2; vertices: -2.
         assert!((local_energy(&diagram, &model) - 0.25).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn sub_counts_split_the_order() {
+        use crate::model::FrohlichModel;
+
+        let model = std::sync::Arc::new(FrohlichModel::new(1.0));
+        let q = Vector3::new(1.0, 0.0, 0.0);
+        let mut diagram = Diagram::new(0.0, Vector3::zeros(), 16.0, 0, 8);
+        diagram.set_vertex_tau(diagram.tail, 16.0);
+        diagram.insert_arc(1.0, 1.5, q, 0); // short
+        diagram.insert_arc(2.0, 4.0, q, 0); // > τ/16
+        diagram.insert_arc(5.0, 10.0, q, 0); // > τ/4, covers τ/2
+        let mut counts = [0.0; 4];
+        sub_counts(&diagram, &mut counts);
+        assert_eq!(counts, [2.0, 1.0, 1.0, 3.0]);
+
+        let mut measurement = DiagMeasurement::new(model, 4, 2, 10, 16.0, 2.0)
+            .with_diagnostics(0)
+            .with_sub_counts();
+        measurement.measure(&diagram);
+        let state = measurement.finish().blocking_state();
+        assert_eq!(state[&0].levels()[0].sum[..2], [3.0, 1.0]);
+        assert_eq!(state[&0].levels()[0].sum[4..], counts);
+        assert_eq!(blocking_observables(8)[7], "n_nu0");
+        assert_eq!(blocking_observables(4), BLOCKING_OBSERVABLES);
     }
 
     #[test]

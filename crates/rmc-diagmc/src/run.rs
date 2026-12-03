@@ -273,6 +273,7 @@ pub fn run_leg(
             build_cfg.tau_fit,
         )
         .with_diagnostics(chain.0)
+        .with_sub_counts()
         .continue_blocking(blocking.as_ref());
         (diagram, kernel, measurement)
     })

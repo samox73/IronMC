@@ -10,8 +10,12 @@
 //! | `trace/sums` | f64 `(C, T, 7)` | block sums of `TRACE_FIELDS` over all cycles |
 //! | `trace/start` | u64 `(T,)` | first cycle of each trace block |
 //! | `blocking/n` | u64 `(C, K)` | values per blocking level |
-//! | `blocking/{sum,first,last}` | f64 `(C, K, 4)` | per level: `Σx`, first, last value |
-//! | `blocking/{outer,lag}` | f64 `(C, K, 4, 4)` | per level: `Σ x xᵀ`, `Σ x_i x_{i+1}ᵀ` |
+//! | `blocking/{sum,first,last}` | f64 `(C, K, D)` | per level: `Σx`, first, last value |
+//! | `blocking/{outer,lag}` | f64 `(C, K, D, D)` | per level: `Σ x xᵀ`, `Σ x_i x_{i+1}ᵀ` |
+//!
+//! `D` is the blocking dimension, its components named by the `blocking` group's `observables`
+//! attribute ([`blocking_observables`](crate::blocking_observables)): 4, or more for chains
+//! that also block the sub-counts.
 //!
 //! `blocking/*` covers legs `blocking_first_leg..=leg` (a root attribute; files written before
 //! it existed cover their own leg only); everything else covers the file's own leg.
@@ -23,7 +27,7 @@ use hdf5_pure::{AttrValue, FileBuilder};
 use rmc_core::{Result, RmcError};
 use rmc_stats::{LogTrace, TRACE_BLOCKS_PER_OCTAVE};
 
-use crate::measure::{BLOCKING_OBSERVABLES, MeasurementData, TRACE_FIELDS};
+use crate::measure::{BLOCKING_OBSERVABLES, MeasurementData, TRACE_FIELDS, blocking_observables};
 
 /// Root attributes of a diagnostics file: where its chains sit in the run.
 #[derive(Clone, Debug)]
@@ -48,7 +52,11 @@ pub struct DiagnosticsAttrs {
 /// naming and (atomic) writing are the caller's business.
 pub fn diagnostics_h5(data: &MeasurementData, attrs: &DiagnosticsAttrs) -> Result<Vec<u8>> {
     let chains = data.diagnostics();
-    let (fields, dim) = (TRACE_FIELDS.len(), BLOCKING_OBSERVABLES.len());
+    // All chains of a run record the same observables.
+    let dim = chains
+        .first()
+        .map_or(BLOCKING_OBSERVABLES.len(), |chain| chain.blocking.dim());
+    let fields = TRACE_FIELDS.len();
     let blocks = chains
         .iter()
         .map(|chain| chain.trace.sums().len() / fields)
@@ -134,7 +142,10 @@ pub fn diagnostics_h5(data: &MeasurementData, attrs: &DiagnosticsAttrs) -> Resul
         .create_dataset("lag")
         .with_f64_data(&lag)
         .with_shape(&[c, k, d, d]);
-    group.set_attr("observables", names(&BLOCKING_OBSERVABLES));
+    group.set_attr(
+        "observables",
+        AttrValue::StringArray(blocking_observables(dim)),
+    );
     file.add_group(group.finish());
 
     file.set_attr("rank", AttrValue::U64(attrs.rank));
