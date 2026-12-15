@@ -25,6 +25,7 @@ pub struct AddPhonon {
     model: Arc<dyn Model>,
     proposal: Option<AddProposal>,
     phase_change: Complex64,
+    new_g: Vec<Complex64>,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +43,7 @@ impl AddPhonon {
             model,
             proposal: None,
             phase_change: Complex64::new(1.0, 0.0),
+            new_g: Vec::new(),
         }
     }
 
@@ -87,7 +89,15 @@ impl Update<Diagram> for AddPhonon {
         }
         let tau_pdf = time_proposal_pdf(diagram.tau(), tau1, tau2, lambda);
 
-        let ratio = weight::insert_arc_ratio(diagram, self.model.as_ref(), tau1, tau2, q, branch);
+        let ratio = weight::insert_arc_ratio(
+            diagram,
+            self.model.as_ref(),
+            tau1,
+            tau2,
+            q,
+            branch,
+            &mut self.new_g,
+        );
         self.phase_change = ratio.phase;
         self.proposal = Some(AddProposal {
             tau1,
@@ -101,7 +111,12 @@ impl Update<Diagram> for AddPhonon {
 
     fn accept(&mut self, diagram: &mut Diagram) {
         let proposal = self.proposal.take().expect("accepted move has a proposal");
-        diagram.insert_arc(proposal.tau1, proposal.tau2, proposal.q, proposal.branch);
+        let (left, right) =
+            diagram.insert_arc(proposal.tau1, proposal.tau2, proposal.q, proposal.branch);
+        debug_assert_eq!(self.new_g.len(), right - left + 1);
+        for (vertex, &g) in diagram.vertices[left..=right].iter_mut().zip(&self.new_g) {
+            vertex.g = g;
+        }
         diagram.apply_ratio(&proposal.ratio);
     }
 }
@@ -111,6 +126,7 @@ pub struct RemovePhonon {
     model: Arc<dyn Model>,
     proposal: Option<RemoveProposal>,
     phase_change: Complex64,
+    new_g: Vec<Complex64>,
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +142,7 @@ impl RemovePhonon {
             model,
             proposal: None,
             phase_change: Complex64::new(1.0, 0.0),
+            new_g: Vec::new(),
         }
     }
 
@@ -155,7 +172,8 @@ impl Update<Diagram> for RemovePhonon {
             vertex.branch,
         );
         let tau_pdf = time_proposal_pdf(diagram.tau(), vertex.tau, diagram.v(right).tau, lambda);
-        let ratio = weight::remove_arc_ratio(diagram, self.model.as_ref(), left, right);
+        let ratio =
+            weight::remove_arc_ratio(diagram, self.model.as_ref(), left, right, &mut self.new_g);
         self.phase_change = ratio.phase;
         self.proposal = Some(RemoveProposal { left, right, ratio });
         ratio.modulus() * diagram.order as f64 * q_pdf * tau_pdf
@@ -164,6 +182,12 @@ impl Update<Diagram> for RemovePhonon {
     fn accept(&mut self, diagram: &mut Diagram) {
         let proposal = self.proposal.take().expect("accepted move has a proposal");
         diagram.remove_arc(proposal.left, proposal.right);
+        // new_g covers the old left..=right; the vertices between them moved
+        // down by one.
+        let inner = diagram.vertices[proposal.left..proposal.right - 1].iter_mut();
+        for (vertex, &g) in inner.zip(&self.new_g[1..]) {
+            vertex.g = g;
+        }
         diagram.apply_ratio(&proposal.ratio);
     }
 }

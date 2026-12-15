@@ -16,6 +16,15 @@ pub struct Vertex {
     pub link: usize,
     pub prev: usize,
     pub next: usize,
+    /// Cached vertex amplitude `g(k, q, ν)` at the electron momentum under
+    /// the arc: `p_out` for the emitting (left) endpoint, the incoming
+    /// momentum for the absorbing (right) one. An arc's factor is
+    /// `g_left · conj(g_right)`. The accepted updates keep it current;
+    /// `insert_arc`/`remove_arc`/`update_arc_q` called directly leave it
+    /// stale until `weight::sync_vertex_cache`. Not serialized (checkpoints
+    /// keep their format); a resume rebuilds it.
+    #[serde(skip)]
+    pub g: Complex64,
     arc_id: usize,
 }
 
@@ -29,6 +38,7 @@ impl Vertex {
             link: NONE,
             prev: NONE,
             next: NONE,
+            g: Complex64::new(0.0, 0.0),
             arc_id: NONE,
         }
     }
