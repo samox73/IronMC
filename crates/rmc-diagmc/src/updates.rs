@@ -88,6 +88,23 @@ impl Update<Diagram> for AddPhonon {
             return -1.0;
         }
         let tau_pdf = time_proposal_pdf(diagram.tau(), tau1, tau2, lambda);
+        let proposal_pdf = (diagram.order + 1) as f64 * q_pdf * tau_pdf;
+
+        // Delayed acceptance: `first` is the acceptance ratio with the
+        // model's estimate in place of every vertex amplitude. Rejecting on
+        // it here costs no vertex evaluation; a survivor is accepted with
+        // min(1, true ratio / first), which keeps detailed balance because
+        // the removal of the same arc uses exactly 1/first.
+        let mut first = 1.0;
+        if let Some(estimate) = self.model.arc_weight_estimate(q, branch) {
+            debug_assert!(estimate > 0.0 && estimate.is_finite());
+            let model = self.model.as_ref();
+            let log = weight::insert_arc_propagators(diagram, model, tau1, tau2, q, branch);
+            first = estimate * log.exp() / proposal_pdf;
+            if rng.random::<f64>() >= first {
+                return 0.0;
+            }
+        }
 
         let ratio = weight::insert_arc_ratio(
             diagram,
@@ -106,7 +123,7 @@ impl Update<Diagram> for AddPhonon {
             branch,
             ratio,
         });
-        ratio.modulus() / ((diagram.order + 1) as f64 * q_pdf * tau_pdf)
+        ratio.modulus() / proposal_pdf / first
     }
 
     fn accept(&mut self, diagram: &mut Diagram) {
@@ -172,11 +189,23 @@ impl Update<Diagram> for RemovePhonon {
             vertex.branch,
         );
         let tau_pdf = time_proposal_pdf(diagram.tau(), vertex.tau, diagram.v(right).tau, lambda);
+
+        // Delayed acceptance, the inverse of the stage in `AddPhonon`.
+        let mut first = 1.0;
+        if let Some(estimate) = self.model.arc_weight_estimate(vertex.q, vertex.branch) {
+            debug_assert!(estimate > 0.0 && estimate.is_finite());
+            let log = weight::remove_arc_propagators(diagram, self.model.as_ref(), left, right);
+            first = log.exp() / estimate * (diagram.order as f64 * q_pdf * tau_pdf);
+            if rng.random::<f64>() >= first {
+                return 0.0;
+            }
+        }
+
         let ratio =
             weight::remove_arc_ratio(diagram, self.model.as_ref(), left, right, &mut self.new_g);
         self.phase_change = ratio.phase;
         self.proposal = Some(RemoveProposal { left, right, ratio });
-        ratio.modulus() * diagram.order as f64 * q_pdf * tau_pdf
+        ratio.modulus() * diagram.order as f64 * q_pdf * tau_pdf / first
     }
 
     fn accept(&mut self, diagram: &mut Diagram) {
@@ -375,5 +404,82 @@ mod tests {
         );
         assert_eq!(diagram.vertices, original.vertices);
         assert_eq!(diagram.order, original.order);
+    }
+
+    /// Fröhlich with an arbitrary (wrong) `arc_weight_estimate`.
+    struct Estimated(FrohlichModel);
+
+    impl Model for Estimated {
+        fn n_branches(&self) -> usize {
+            self.0.n_branches()
+        }
+        fn electron_energy(&self, k: Vector3<f64>) -> f64 {
+            self.0.electron_energy(k)
+        }
+        fn phonon_energy(&self, q: Vector3<f64>, nu: usize) -> f64 {
+            self.0.phonon_energy(q, nu)
+        }
+        fn vertex(&self, k: Vector3<f64>, q: Vector3<f64>, nu: usize) -> Complex64 {
+            self.0.vertex(k, q, nu)
+        }
+        fn propose_phonon(&self, rng: &mut dyn Rng) -> (Vector3<f64>, usize, f64) {
+            self.0.propose_phonon(rng)
+        }
+        fn propose_phonon_pdf(&self, q: Vector3<f64>, nu: usize) -> f64 {
+            self.0.propose_phonon_pdf(q, nu)
+        }
+        fn arc_weight_estimate(&self, q: Vector3<f64>, _nu: usize) -> Option<f64> {
+            Some(0.3 + q.norm_squared())
+        }
+    }
+
+    /// With an estimate, `attempt` returns (true ratio) / (first-stage ratio)
+    /// for a move that passed the first stage. Add × remove of the same arc
+    /// is then 1 only if the two first-stage ratios are inverse as well,
+    /// which is what delayed acceptance needs for detailed balance.
+    #[test]
+    fn delayed_acceptance_stages_are_inverse() {
+        let model: Arc<dyn Model> = Arc::new(Estimated(FrohlichModel::new(1.0)));
+        let mut diagram = Diagram::new(-1.2, Vector3::zeros(), 10.0, 0, 10);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
+        let mut add = AddPhonon::new(model.clone());
+        let mut remove = RemovePhonon::new(model);
+        let mut checked = 0;
+        while checked < 50 {
+            let add_probability = add.attempt(&mut diagram, &mut rng);
+            let Some(added) = add.proposal else { continue };
+            if !(add_probability > 0.0 && add_probability.is_finite()) {
+                continue;
+            }
+            add.accept(&mut diagram);
+            // Propose removals until one picks the new arc and passes stage 1.
+            for _ in 0..10_000 {
+                let remove_probability = remove.attempt(&mut diagram, &mut rng);
+                let Some(removed) = remove.proposal else {
+                    continue;
+                };
+                if diagram.v(removed.left).tau != added.tau1
+                    || diagram.v(removed.right).tau != added.tau2
+                {
+                    continue;
+                }
+                assert!(
+                    (add_probability * remove_probability - 1.0).abs() < 1.0e-9,
+                    "{add_probability} * {remove_probability} != 1 at order {}",
+                    diagram.order
+                );
+                checked += 1;
+                // Keep some arcs so later moves cover existing vertices.
+                if diagram.order > 6 {
+                    remove.accept(&mut diagram);
+                }
+                break;
+            }
+            while diagram.order > 8 {
+                if remove.attempt(&mut diagram, &mut rng) >= 0.0 && remove.proposal.is_some() {
+                    remove.accept(&mut diagram);
+                }
+            }
+        }
     }
 }

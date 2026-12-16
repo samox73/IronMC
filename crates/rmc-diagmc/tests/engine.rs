@@ -176,6 +176,66 @@ fn holstein_flat_energy_is_grid_independent() {
     assert_within_3sigma("fixed-tau thermo", report.e0_thermo, target);
 }
 
+/// Holstein with a deliberately wrong, q-dependent estimate of |g|² = 0.36.
+struct BadEstimate(HolsteinFlatModel);
+
+impl Model for BadEstimate {
+    fn n_branches(&self) -> usize {
+        1
+    }
+    fn electron_energy(&self, k: Vector3<f64>) -> f64 {
+        self.0.electron_energy(k)
+    }
+    fn phonon_energy(&self, q: Vector3<f64>, nu: usize) -> f64 {
+        self.0.phonon_energy(q, nu)
+    }
+    fn vertex(&self, k: Vector3<f64>, q: Vector3<f64>, nu: usize) -> Complex64 {
+        self.0.vertex(k, q, nu)
+    }
+    fn propose_phonon(&self, rng: &mut dyn Rng) -> (Vector3<f64>, usize, f64) {
+        self.0.propose_phonon(rng)
+    }
+    fn propose_phonon_pdf(&self, q: Vector3<f64>, nu: usize) -> f64 {
+        self.0.propose_phonon_pdf(q, nu)
+    }
+    fn log_momentum_measure(&self) -> f64 {
+        self.0.log_momentum_measure()
+    }
+    fn arc_weight_estimate(&self, q: Vector3<f64>, _nu: usize) -> Option<f64> {
+        Some(0.05 + 2.0 * q[0])
+    }
+}
+
+#[test]
+#[ignore = "statistical correctness run"]
+fn delayed_acceptance_keeps_the_exact_energy() {
+    let config = DiagConfig {
+        mu: -0.6,
+        max_tau: 20.0,
+        tau_fit: 10.0,
+        num_bins: 40,
+        chains: 4,
+        max_steps: 1_000_000,
+        warmup_steps: 100_000,
+        steps_per_cycle: 5,
+        n_batches: 20,
+        ..DiagConfig::default()
+    };
+    let model = Arc::new(BadEstimate(HolsteinFlatModel { n: 4, gamma: 0.6 }));
+    let report = run(model.clone(), config.clone()).unwrap();
+    assert_within_3sigma("fit", report.e0.unwrap(), -0.36);
+    assert_within_3sigma("thermo", report.e0_thermo, -0.36);
+    let report = run(
+        model,
+        DiagConfig {
+            fixed_tau: true,
+            ..config
+        },
+    )
+    .unwrap();
+    assert_within_3sigma("fixed-tau thermo", report.e0_thermo, -0.36);
+}
+
 fn assert_within_3sigma(name: &str, estimate: rmc_diagmc::Estimate, target: f64) {
     eprintln!("{name}: {} +/- {}", estimate.mean, estimate.stderr);
     assert!(

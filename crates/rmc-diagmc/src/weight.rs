@@ -149,6 +149,37 @@ pub fn remove_arc_ratio(
     }
 }
 
+/// Log-modulus of the ratio for inserting an arc without any vertex
+/// amplitude: the electron and phonon propagators and the momentum measure.
+/// Needs no `Model::vertex` call.
+pub fn insert_arc_propagators(
+    diagram: &Diagram,
+    model: &dyn Model,
+    tau1: f64,
+    tau2: f64,
+    q: Vector3<f64>,
+    branch: usize,
+) -> f64 {
+    segment_change(diagram, model, tau1, tau2, |p| p - q)
+        - model.log_momentum_measure()
+        - model.phonon_energy(q, branch) * (tau2 - tau1)
+}
+
+/// [`insert_arc_propagators`] for removing the arc `left..right`: minus the
+/// value of inserting it.
+pub fn remove_arc_propagators(
+    diagram: &Diagram,
+    model: &dyn Model,
+    left: usize,
+    right: usize,
+) -> f64 {
+    let vertex = diagram.v(left);
+    let tau2 = diagram.v(right).tau;
+    segment_change(diagram, model, vertex.tau, tau2, |p| p + vertex.q)
+        + model.log_momentum_measure()
+        + model.phonon_energy(vertex.q, vertex.branch) * (tau2 - vertex.tau)
+}
+
 pub fn shift_vertex_tau_ratio(
     diagram: &Diagram,
     model: &dyn Model,
