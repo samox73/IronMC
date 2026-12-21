@@ -17,5 +17,5 @@ pub use measure::{
     Report, blocking_observables, first_fit_bin, sub_counts, summarize,
 };
 pub use model::{FrohlichModel, Model};
-pub use run::{DiagConfig, SlotmapLeg, run, run_leg, run_seeds};
+pub use run::{DiagConfig, SHOW_PROGRESS, SlotmapLeg, run, run_leg, run_seeds};
 pub use updates::{DiagUpdate, update_set, update_set_fixed_tau};
