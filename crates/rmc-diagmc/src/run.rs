@@ -1,7 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use indicatif::{MultiProgress, ProgressBar};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget};
 use nalgebra::Vector3;
 use rand::Rng;
 use rmc_core::mc::{
@@ -18,6 +19,10 @@ use crate::measure::{DiagMeasurement, MeasurementData, Report, summarize};
 use crate::model::Model;
 use crate::updates::{update_set, update_set_fixed_tau};
 use crate::weight;
+
+/// Whether [`run_leg`] draws its per-chain progress bars. Store `false` before
+/// a run whose own output matters, e.g. a benchmark that prints a few lines.
+pub static SHOW_PROGRESS: AtomicBool = AtomicBool::new(true);
 
 // Unknown keys are an error: a misspelled optional key would otherwise run
 // with its default and nobody would notice.
@@ -237,6 +242,14 @@ pub fn run_leg(
         )));
     }
 
+    // The vertex-amplitude cache is not part of a checkpoint.
+    let resume = resume.map(|mut chains| {
+        for (diagram, _) in &mut chains {
+            weight::sync_vertex_cache(diagram, model.as_ref());
+        }
+        chains
+    });
+
     let expected_samples = cfg.max_steps.div_ceil(cfg.steps_per_cycle) as usize;
     let build_cfg = cfg.clone();
     let build_model = model.clone();
@@ -287,6 +300,9 @@ pub fn run_leg(
 
     // Per-chain progress bars (hidden automatically when stderr is not a tty).
     let multi = MultiProgress::new();
+    if !SHOW_PROGRESS.load(Ordering::Relaxed) {
+        multi.set_draw_target(ProgressDrawTarget::hidden());
+    }
     let progress = |total_steps: u64, label: String, finish: String| {
         let bar = multi.add(ProgressBar::new(total_steps));
         bar.set_style(default_progress_style());
@@ -378,6 +394,15 @@ where
             assert!(
                 diagram.check_consistency(),
                 "diagram bookkeeping (links/ordering/momenta) is inconsistent"
+            );
+            // Not bitwise: a continuum model sees momenta that differ by one
+            // rounding, (p − q) + q against p. Grid models agree exactly.
+            assert!(
+                (diagram.head + 1..diagram.tail).all(|key| {
+                    let fresh = weight::vertex_amplitude(diagram, self.model.as_ref(), key);
+                    (diagram.v(key).g - fresh).norm() <= 1.0e-8 * fresh.norm()
+                }),
+                "cached vertex amplitudes are stale"
             );
             let cached_log = diagram.cached_log_modulus();
             let cached_phase = diagram.cached_phase();

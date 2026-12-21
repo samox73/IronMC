@@ -24,6 +24,18 @@ pub trait Model: Send + Sync {
     fn phonon_frequency_cutoff(&self) -> f64 {
         0.0
     }
+
+    /// A cheap estimate of `|g(k, q, ν)|²` that does not depend on `k`, or
+    /// `None` (the default) for none. With an estimate, adding or removing
+    /// an arc is decided in two stages (delayed acceptance): first on the
+    /// weight ratio in which every arc counts with this estimate, which needs
+    /// no [`Model::vertex`] call, and only if that passes on the true ratio
+    /// divided by the first one. Any strictly positive finite value keeps the
+    /// sampled distribution exact; a poor estimate only lowers the acceptance
+    /// rate. It must be the same value every time for a given `(q, ν)`.
+    fn arc_weight_estimate(&self, _q: Vector3<f64>, _nu: usize) -> Option<f64> {
+        None
+    }
 }
 
 /// Fröhlich model in ℏ=m=ω_LO=1 units, provided only as an engine check.

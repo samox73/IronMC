@@ -70,6 +70,9 @@ fn ratio(before: &Diagram, after: &Diagram, model: &dyn Model) -> WeightRatio {
     }
 }
 
+/// Weight ratio for inserting an arc, read from the cached vertex amplitudes.
+/// `new_g` receives the amplitudes of `vertices[left..=right]` as they are
+/// after the insertion (the new endpoints first and last).
 pub fn insert_arc_ratio(
     diagram: &Diagram,
     model: &dyn Model,
@@ -77,19 +80,18 @@ pub fn insert_arc_ratio(
     tau2: f64,
     q: Vector3<f64>,
     branch: usize,
+    new_g: &mut Vec<Complex64>,
 ) -> LocalRatio {
-    let changed_arcs = changed_arc_factors(diagram, model, tau1, tau2, q, None);
+    let changed_arcs = changed_arc_factors(diagram, model, tau1, tau2, q, None, new_g);
     let mut log_modulus =
         segment_change(diagram, model, tau1, tau2, |p| p - q) + changed_arcs.log_modulus;
     let first = segment_at(diagram, tau1);
     let last = segment_at(diagram, tau2);
-    let factor = arc_factor(
-        model,
-        diagram.v(first).p_out - q,
-        diagram.v(last).p_out - q,
-        q,
-        branch,
-    );
+    let g_left = model.vertex(diagram.v(first).p_out - q, q, branch);
+    let g_right = model.vertex(diagram.v(last).p_out - q, q, branch);
+    new_g.insert(0, g_left);
+    new_g.push(g_right);
+    let factor = g_left * g_right.conj();
     let modulus = factor.norm();
     if modulus == 0.0 || !modulus.is_finite() {
         return LocalRatio {
@@ -106,28 +108,18 @@ pub fn insert_arc_ratio(
     }
 }
 
+/// Weight ratio for removing an arc, read from the cached vertex amplitudes.
+/// `new_g[1..new_g.len() - 1]` receives the new amplitudes of the vertices
+/// between the removed endpoints.
 pub fn remove_arc_ratio(
     diagram: &Diagram,
     model: &dyn Model,
     left: usize,
     right: usize,
+    new_g: &mut Vec<Complex64>,
 ) -> LocalRatio {
     assert_eq!(diagram.v(left).link, right);
     let vertex = diagram.v(left);
-    let factor = arc_factor(
-        model,
-        vertex.p_out,
-        diagram.incoming_momentum(right),
-        vertex.q,
-        vertex.branch,
-    );
-    let modulus = factor.norm();
-    if modulus == 0.0 || !modulus.is_finite() {
-        return LocalRatio {
-            log_modulus: f64::INFINITY,
-            phase: Complex64::new(1.0, 0.0),
-        };
-    }
     let changed_arcs = changed_arc_factors(
         diagram,
         model,
@@ -135,7 +127,16 @@ pub fn remove_arc_ratio(
         diagram.v(right).tau,
         -vertex.q,
         Some((left, right)),
+        new_g,
     );
+    let factor = vertex.g * diagram.v(right).g.conj();
+    let modulus = factor.norm();
+    if modulus == 0.0 || !modulus.is_finite() {
+        return LocalRatio {
+            log_modulus: f64::INFINITY,
+            phase: Complex64::new(1.0, 0.0),
+        };
+    }
     let mut log_modulus = segment_change(diagram, model, vertex.tau, diagram.v(right).tau, |p| {
         p + vertex.q
     });
@@ -146,6 +147,37 @@ pub fn remove_arc_ratio(
         log_modulus,
         phase: changed_arcs.phase * (factor / modulus).conj(),
     }
+}
+
+/// Log-modulus of the ratio for inserting an arc without any vertex
+/// amplitude: the electron and phonon propagators and the momentum measure.
+/// Needs no `Model::vertex` call.
+pub fn insert_arc_propagators(
+    diagram: &Diagram,
+    model: &dyn Model,
+    tau1: f64,
+    tau2: f64,
+    q: Vector3<f64>,
+    branch: usize,
+) -> f64 {
+    segment_change(diagram, model, tau1, tau2, |p| p - q)
+        - model.log_momentum_measure()
+        - model.phonon_energy(q, branch) * (tau2 - tau1)
+}
+
+/// [`insert_arc_propagators`] for removing the arc `left..right`: minus the
+/// value of inserting it.
+pub fn remove_arc_propagators(
+    diagram: &Diagram,
+    model: &dyn Model,
+    left: usize,
+    right: usize,
+) -> f64 {
+    let vertex = diagram.v(left);
+    let tau2 = diagram.v(right).tau;
+    segment_change(diagram, model, vertex.tau, tau2, |p| p + vertex.q)
+        + model.log_momentum_measure()
+        + model.phonon_energy(vertex.q, vertex.branch) * (tau2 - vertex.tau)
 }
 
 pub fn shift_vertex_tau_ratio(
@@ -204,6 +236,7 @@ fn changed_arc_factors(
     tau2: f64,
     inserted_q: Vector3<f64>,
     skip: Option<(usize, usize)>,
+    new_g: &mut Vec<Complex64>,
 ) -> LocalRatio {
     let mut ratio = LocalRatio {
         log_modulus: 0.0,
@@ -214,14 +247,14 @@ fn changed_arc_factors(
         .vertices
         .partition_point(|vertex| vertex.tau <= tau2)
         .min(diagram.tail);
+    new_g.clear();
+    new_g.resize(end - start, Complex64::new(0.0, 0.0));
     for key in start..end {
         let linked = diagram.v(key).link;
         if linked == usize::MAX {
             continue;
         }
         let (left, right) = if key < linked { (key, linked) } else { (linked, key) };
-        let old_emit = diagram.v(left).p_out;
-        let old_absorb = diagram.incoming_momentum(right);
         let emit_changed = diagram.v(left).tau >= tau1 && diagram.v(left).tau < tau2;
         let absorb_changed = diagram.v(right).tau > tau1 && diagram.v(right).tau <= tau2;
         if skip == Some((left, right))
@@ -230,15 +263,20 @@ fn changed_arc_factors(
         {
             continue;
         }
+        let old_emit = diagram.v(left).p_out;
+        let old_absorb = diagram.incoming_momentum(right);
         let vertex = diagram.v(left);
-        let old = arc_factor(model, old_emit, old_absorb, vertex.q, vertex.branch);
-        let new = arc_factor(
-            model,
-            old_emit - inserted_q * f64::from(emit_changed),
-            old_absorb - inserted_q * f64::from(absorb_changed),
-            vertex.q,
-            vertex.branch,
-        );
+        let (mut g_emit, mut g_absorb) = (vertex.g, diagram.v(right).g);
+        let old = g_emit * g_absorb.conj();
+        if emit_changed {
+            g_emit = model.vertex(old_emit - inserted_q, vertex.q, vertex.branch);
+            new_g[left - start] = g_emit;
+        }
+        if absorb_changed {
+            g_absorb = model.vertex(old_absorb - inserted_q, vertex.q, vertex.branch);
+            new_g[right - start] = g_absorb;
+        }
+        let new = g_emit * g_absorb.conj();
         let old_modulus = old.norm();
         let new_modulus = new.norm();
         if old_modulus == 0.0 || new_modulus == 0.0 {
@@ -260,7 +298,24 @@ pub(crate) fn segment_at(diagram: &Diagram, tau: f64) -> usize {
         .min(diagram.tail - 1)
 }
 
+/// The amplitude vertex `key` contributes to its arc's factor, evaluated
+/// from the model (the value `Vertex::g` caches).
+pub fn vertex_amplitude(diagram: &Diagram, model: &dyn Model, key: usize) -> Complex64 {
+    let vertex = diagram.v(key);
+    let k = if vertex.link > key { vertex.p_out } else { diagram.incoming_momentum(key) };
+    model.vertex(k, vertex.q, vertex.branch)
+}
+
+/// Fill every vertex's cached amplitude from the model. Needed after a
+/// diagram is deserialized or edited outside the updates.
+pub fn sync_vertex_cache(diagram: &mut Diagram, model: &dyn Model) {
+    for key in diagram.head + 1..diagram.tail {
+        diagram.vertices[key].g = vertex_amplitude(diagram, model, key);
+    }
+}
+
 pub fn sync_cache(diagram: &mut Diagram, model: &dyn Model) {
+    sync_vertex_cache(diagram, model);
     let (log_modulus, phase) = log_modulus_and_phase(diagram, model);
     diagram.set_cached_weight(log_modulus, phase);
 }
@@ -380,6 +435,8 @@ mod tests {
                     );
                     diagram.insert_arc(tau[0], tau[1], q, 0);
                 }
+                sync_vertex_cache(&mut diagram, model);
+                let mut new_g = Vec::new();
 
                 let tau1 = rng.random_range(0.01..5.0);
                 let tau2 = rng.random_range(tau1 + 0.001..5.99);
@@ -388,18 +445,22 @@ mod tests {
                     rng.random_range(-0.8..0.8),
                     rng.random_range(-0.8..0.8),
                 );
-                let local = insert_arc_ratio(&diagram, model, tau1, tau2, q, 0);
+                let local = insert_arc_ratio(&diagram, model, tau1, tau2, q, 0, &mut new_g);
                 let mut after = diagram.clone();
-                after.insert_arc(tau1, tau2, q, 0);
+                let (left, right) = after.insert_arc(tau1, tau2, q, 0);
                 assert_matches_scratch(&diagram, &after, model, local);
+                assert_fresh(&after, model, left, &new_g);
+                assert_eq!(new_g.len(), right - left + 1);
 
                 if diagram.order > 0 {
                     let (left, right) =
                         diagram.nth_arc(rng.random_range(0..diagram.order)).unwrap();
-                    let local = remove_arc_ratio(&diagram, model, left, right);
+                    let local = remove_arc_ratio(&diagram, model, left, right, &mut new_g);
                     let mut after = diagram.clone();
                     after.remove_arc(left, right);
                     assert_matches_scratch(&diagram, &after, model, local);
+                    assert_eq!(new_g.len(), right - left + 1);
+                    assert_fresh(&after, model, left, &new_g[1..new_g.len() - 1]);
 
                     let key = rng.random_range(1..diagram.tail);
                     let new_tau = diagram.v(key - 1).tau
@@ -417,6 +478,14 @@ mod tests {
                 after.set_vertex_tau(after.tail, new_tau);
                 assert_matches_scratch(&diagram, &after, model, local);
             }
+        }
+    }
+
+    /// `new_g` matches the amplitudes evaluated on the updated diagram from
+    /// `start` on (to rounding: the momenta can differ by (p − q) + q vs p).
+    fn assert_fresh(after: &Diagram, model: &dyn Model, start: usize, new_g: &[Complex64]) {
+        for (i, &g) in new_g.iter().enumerate() {
+            assert!((g - vertex_amplitude(after, model, start + i)).norm() < 1.0e-12);
         }
     }
 
