@@ -21,11 +21,13 @@ pub struct GreenFunction {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Report {
-    /// Decay-fit estimators and the G(τ) curve exist only in free-τ mode; a
+    /// The decay-fit energy and the G(τ) curve exist only in free-τ mode; a
     /// fixed-τ run samples at τ = max_tau exactly, so they are `None` there
     /// (omitted from JSON) and `e0_thermo` is the estimator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e0: Option<Estimate>,
+    /// Quasiparticle weight: from the decay fit in free-τ mode, from
+    /// [`bare_fraction`] in fixed-τ mode (`None` if the driver does not record it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z: Option<Estimate>,
     pub e0_thermo: Estimate,
@@ -50,9 +52,38 @@ pub struct Batch {
     pub phase_sum: Complex64,
     pub order_sum: f64,
     pub count: u64,
+    /// Σ Re(phase)·[`bare_fraction`]; NaN where it was not recorded. Not
+    /// serialized, so that the stored form of a batch stays as it was: see
+    /// [`MeasurementData::bare_sums`].
+    #[serde(skip, default = "not_recorded")]
+    pub bare_sum: f64,
+}
+
+fn not_recorded() -> f64 {
+    f64::NAN
 }
 
 impl MeasurementData {
+    /// [`Batch::bare_sum`] of every batch, for a caller that stores the data.
+    pub fn bare_sums(&self) -> Vec<f64> {
+        self.batches.iter().map(|batch| batch.bare_sum).collect()
+    }
+
+    /// Put back what [`Self::bare_sums`] gave, after loading.
+    pub fn set_bare_sums(&mut self, sums: &[f64]) -> Result<()> {
+        if sums.len() != self.batches.len() {
+            return Err(RmcError::InvalidState(format!(
+                "{} bare sums for {} batches",
+                sums.len(),
+                self.batches.len()
+            )));
+        }
+        for (batch, &sum) in self.batches.iter_mut().zip(sums) {
+            batch.bare_sum = sum;
+        }
+        Ok(())
+    }
+
     /// Raw batches, chain-major: `finish` keeps exactly `n_batches` entries per
     /// chain (a folded tail leaves an empty batch behind), and `merge` appends
     /// chains in order, so batch `i` belongs to local chain `i / n_batches`.
@@ -81,6 +112,7 @@ impl Batch {
         self.phase_sum += other.phase_sum;
         self.order_sum += other.order_sum;
         self.count += other.count;
+        self.bare_sum += other.bare_sum;
     }
 
     /// `total − self`: the leave-one-out replicate in O(bins) instead of a
@@ -98,6 +130,7 @@ impl Batch {
         out.phase_sum -= self.phase_sum;
         out.order_sum -= self.order_sum;
         out.count -= self.count;
+        out.bare_sum -= self.bare_sum;
         out
     }
 }
@@ -148,6 +181,32 @@ pub fn sub_counts(diagram: &Diagram, out: &mut [f64]) {
         out[2] += f64::from(start < 0.5 * tau && 0.5 * tau < end);
         out[SUB_COUNTS.len() + diagram.v(left).branch] += 1.0;
     }
+}
+
+/// Fraction of the time window [3τ/8, 5τ/8] that no phonon arc covers.
+///
+/// Its phase-weighted mean over diagrams of fixed length τ is the quasiparticle
+/// weight Z = |⟨Ψ₀|p_ext⟩|²: with P₀ the projector on the state without phonons,
+/// ⟨P₀⟩ at time t is G(t)·G(τ−t)/G(τ), and G(t) → Z·e^{−E₀t} makes this Z. The
+/// correction is of order e^{−3Δτ/8}, Δ the energy of the first excited state
+/// that overlaps with the bare electron. One electron band is assumed.
+pub fn bare_fraction(diagram: &Diagram) -> f64 {
+    let (start, end) = (0.375 * diagram.tau(), 0.625 * diagram.tau());
+    let (mut bare, mut open) = (0.0, 0_usize);
+    for key in 0..diagram.tail {
+        let vertex = diagram.v(key);
+        if vertex.tau >= end {
+            break;
+        }
+        if key != diagram.head {
+            // An arc opens at its first vertex and closes at its second one.
+            if vertex.link > key { open += 1 } else { open -= 1 }
+        }
+        if open == 0 {
+            bare += (diagram.v(key + 1).tau.min(end) - vertex.tau.max(start)).max(0.0);
+        }
+    }
+    bare / (end - start)
 }
 
 /// Per-chain record for offline warmup and error analysis. It only observes
@@ -357,6 +416,10 @@ impl DiagMeasurement {
     /// the flat/GPU drivers' host-side measurement replay (their per-cycle
     /// sample log carries exactly these fields).
     pub fn measure_sample(&mut self, tau: f64, order: usize, phase: Complex64, local_energy: f64) {
+        self.record(tau, order, phase, local_energy, not_recorded());
+    }
+
+    fn record(&mut self, tau: f64, order: usize, phase: Complex64, local_energy: f64, bare: f64) {
         let batch = (self.next / self.batch_len).min(self.batches.len() - 1);
         let bin = self.tau_bin(tau);
         self.record_diagnostics(true, bin, tau, order, phase, local_energy);
@@ -367,6 +430,7 @@ impl DiagMeasurement {
         data.phase_sum += phase;
         data.order_sum += order as f64;
         data.count += 1;
+        data.bare_sum += phase.re * bare;
         self.next += 1;
     }
 
@@ -400,11 +464,12 @@ impl Measurement<Diagram> for DiagMeasurement {
         if self.row.len() > base {
             sub_counts(diagram, &mut self.row[base..]);
         }
-        self.measure_sample(
+        self.record(
             diagram.tau(),
             diagram.order,
             diagram.cached_phase(),
             local_energy,
+            bare_fraction(diagram),
         );
     }
 
@@ -543,6 +608,26 @@ pub fn summarize(
         ));
     }
 
+    let bare_ratio = |batch: &Batch| batch.bare_sum / batch.phase_sum.re;
+    let z = if fixed_tau {
+        let mean = bare_ratio(&total);
+        mean.is_finite().then(|| {
+            let leave_one: Vec<_> = nonempty
+                .iter()
+                .map(|batch| bare_ratio(&batch.subtracted_from(&total)))
+                .collect();
+            Estimate {
+                mean,
+                stderr: nonlinear_jackknife_error(&leave_one),
+            }
+        })
+    } else {
+        Some(Estimate {
+            mean: z,
+            stderr: nonlinear_jackknife_error(&z_leave_one),
+        })
+    };
+
     let sign_mean = total.phase_sum.re / total.count as f64;
     let order_mean = total.order_sum / total.count as f64;
     let sign_batches = nonempty
@@ -559,10 +644,7 @@ pub fn summarize(
             mean: e0,
             stderr: nonlinear_jackknife_error(&e0_leave_one),
         }),
-        z: (!fixed_tau).then(|| Estimate {
-            mean: z,
-            stderr: nonlinear_jackknife_error(&z_leave_one),
-        }),
+        z,
         e0_thermo: Estimate {
             mean: e0_thermo_mean,
             stderr: nonlinear_jackknife_error(&e0_thermo_leave_one),
@@ -763,6 +845,22 @@ mod tests {
         assert_eq!(state[&0].levels()[0].sum[4..], counts);
         assert_eq!(blocking_observables(8)[7], "n_nu0");
         assert_eq!(blocking_observables(4), BLOCKING_OBSERVABLES);
+    }
+
+    #[test]
+    fn bare_fraction_is_the_uncovered_part_of_the_window() {
+        let q = Vector3::new(1.0, 0.0, 0.0);
+        let mut diagram = Diagram::new(0.0, Vector3::zeros(), 16.0, 0, 8);
+        diagram.set_vertex_tau(diagram.tail, 16.0); // window [6, 10]
+        assert_eq!(bare_fraction(&diagram), 1.0);
+        diagram.insert_arc(1.0, 6.5, q, 0);
+        diagram.insert_arc(12.0, 13.0, q, 0); // outside
+        assert_eq!(bare_fraction(&diagram), 3.5 / 4.0);
+        diagram.insert_arc(7.0, 9.0, q, 0);
+        diagram.insert_arc(8.0, 9.5, q, 0); // overlaps the one before
+        assert_eq!(bare_fraction(&diagram), 1.0 / 4.0);
+        diagram.insert_arc(2.0, 14.0, q, 0);
+        assert_eq!(bare_fraction(&diagram), 0.0);
     }
 
     #[test]

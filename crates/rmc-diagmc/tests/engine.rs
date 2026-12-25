@@ -172,8 +172,10 @@ fn holstein_flat_energy_is_grid_independent() {
         },
     )
     .unwrap();
-    assert!(report.e0.is_none() && report.z.is_none());
+    assert!(report.e0.is_none());
     assert_within_3sigma("fixed-tau thermo", report.e0_thermo, target);
+    // Atomic limit: Z = exp(−γ²/ω²), exactly.
+    assert_within_3sigma("fixed-tau Z", report.z.unwrap(), (-0.36_f64).exp());
 }
 
 /// Holstein with a deliberately wrong, q-dependent estimate of |g|² = 0.36.
