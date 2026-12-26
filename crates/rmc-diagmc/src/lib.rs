@@ -14,7 +14,7 @@ pub use diagnostics_h5::{DiagnosticsAttrs, diagnostics_h5};
 pub use diagram::{Diagram, Vertex};
 pub use measure::{
     BlockingState, ChainDiagnostics, DiagMeasurement, Estimate, GreenFunction, MeasurementData,
-    Report, blocking_observables, first_fit_bin, sub_counts, summarize,
+    Report, bare_fraction, blocking_observables, first_fit_bin, sub_counts, summarize,
 };
 pub use model::{FrohlichModel, Model};
 pub use run::{DiagConfig, SHOW_PROGRESS, SlotmapLeg, run, run_leg, run_seeds};
