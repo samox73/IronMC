@@ -249,7 +249,13 @@ fn assert_within_3sigma(name: &str, estimate: rmc_diagmc::Estimate, target: f64)
 #[test]
 #[ignore = "10M-step statistical correctness run; run explicitly in release mode"]
 fn frohlich_mishchenko_stage_zero() {
-    for (alpha, target) in [(1.0, -1.013), (2.0, -2.08)] {
+    // Energy: perturbation theory, −(α + 0.0159196·α² + 0.000806·α³).
+    // Z and its error from the self-energy, computed with `rmc-frohlich`: another
+    // estimator in another code (12 chains of 6e7 steps).
+    for (alpha, target, z_sigma) in [
+        (1.0, -1.0167, (0.59247, 0.00085)),
+        (2.0, -2.0701, (0.3274, 0.0029)),
+    ] {
         let cfg = DiagConfig {
             mu: target - 0.2,
             max_steps: 10_000_000,
@@ -277,6 +283,12 @@ fn frohlich_mishchenko_stage_zero() {
             fixed.e0_thermo.mean, fixed.e0_thermo.stderr
         );
         assert!((fixed.e0_thermo.mean - target).abs() <= 3.0 * fixed.e0_thermo.stderr);
+        let z = fixed.z.unwrap();
+        eprintln!(
+            "alpha={alpha}: Z={} +/- {}, from the self-energy {z_sigma:?}",
+            z.mean, z.stderr
+        );
+        assert!((z.mean - z_sigma.0).abs() <= 3.0 * z.stderr.hypot(z_sigma.1));
         assert_eq!(report.sign.mean, 1.0);
     }
 }
@@ -302,6 +314,7 @@ fn error_bars_match_seed_scatter() {
         ),
         ("sign", |r| r.sign),
         ("mean_order", |r| r.mean_order),
+        ("z", |r| r.z.unwrap()),
     ] {
         let calibration = ErrorBarCalibration::from_estimates(reports.iter().map(|r| {
             let e = pick(r);
